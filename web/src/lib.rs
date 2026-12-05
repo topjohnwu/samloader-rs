@@ -258,7 +258,7 @@ pub async fn print_pit(
         .map_err(to_js_err)?;
 
     let pit_res = match session.receive_pit_info().await {
-        Ok(pit_bytes) => PitData::new(&pit_bytes)
+        Ok(pit_bytes) => PitData::from_bytes(&pit_bytes)
             .map(|pit_data| (pit_data, pit_bytes))
             .map_err(|e| JsValue::from_str(&format!("Failed to unpack device's PIT file: {e}"))),
         Err(e) => Err(to_js_err(e)),

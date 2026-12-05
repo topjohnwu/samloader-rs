@@ -21,7 +21,6 @@
 
 use binrw::{BinRead, BinWrite, binrw, io::Cursor};
 use modular_bitfield::prelude::*;
-use std::borrow::Cow;
 use std::ffi::CStr;
 
 pub use ::binrw;
@@ -31,73 +30,127 @@ const FILE_IDENTIFIER: u32 = 0x12349876;
 const HEADER_DATA_SIZE: u32 = 28;
 
 const DATA_SIZE: usize = 132;
+const PROJECT_NAME_LENGTH: usize = 8;
+const CPU_BL_ID_LENGTH: usize = 8;
 const PARTITION_NAME_LENGTH: usize = 32;
 const FLASH_FILENAME_LENGTH: usize = 32;
 const FOTA_FILENAME_LENGTH: usize = 32;
 
-/// A fixed-length null-padded ASCII/UTF-8 string used in PIT binary headers.
-#[derive(BinRead, BinWrite)]
-pub struct FixedString<const LEN: usize> {
-    data: [u8; LEN],
-}
-
-impl<const LEN: usize> FixedString<LEN> {
-    /// Converts the fixed-length byte buffer to a lossy standard Rust string.
-    pub fn to_string_lossy(&self) -> Cow<'_, str> {
-        match CStr::from_bytes_until_nul(&self.data) {
-            Ok(cstr) => cstr.to_string_lossy(),
-            Err(_) => String::from_utf8_lossy(&self.data),
-        }
+fn parse_fixed_string<const LEN: usize>(data: [u8; LEN]) -> String {
+    match CStr::from_bytes_until_nul(&data) {
+        Ok(cstr) => cstr.to_string_lossy().into_owned(),
+        Err(_) => String::from_utf8_lossy(&data).into_owned(),
     }
 }
 
-impl<const LEN: usize> Default for FixedString<LEN> {
-    fn default() -> Self {
-        Self { data: [0u8; LEN] }
+fn write_fixed_string<const LEN: usize>(s: &str) -> Result<[u8; LEN], std::io::Error> {
+    if s.len() > LEN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "string length ({} bytes) exceeds maximum ({LEN} bytes)",
+                s.len()
+            ),
+        ));
     }
-}
-
-impl<const LEN: usize> std::fmt::Display for FixedString<LEN> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_string_lossy())
+    if s.as_bytes().contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "string contains an interior NUL byte",
+        ));
     }
-}
-
-impl<const LEN: usize> PartialEq<&str> for FixedString<LEN> {
-    fn eq(&self, other: &&str) -> bool {
-        self.to_string_lossy() == *other
-    }
+    let mut data = [0u8; LEN];
+    data[..s.len()].copy_from_slice(s.as_bytes());
+    Ok(data)
 }
 
 /// Represents the target processor for the binary image.
 #[derive(BinRead, BinWrite, PartialEq, Eq, Copy, Clone, Debug)]
-#[brw(repr = u32)]
+#[br(map = Self::from_raw)]
+#[bw(map = |x: &Self| x.as_raw())]
+#[non_exhaustive]
 pub enum BinaryType {
     /// Application processor (AP / system firmware).
-    ApplicationProcessor = 0,
+    ApplicationProcessor,
     /// Communication processor (CP / modem baseband).
-    CommunicationProcessor = 1,
+    CommunicationProcessor,
+    /// Unrecognized binary type discriminant.
+    ///
+    /// Known discriminants should be constructed via their named variants or [`Self::from_raw`].
+    Unknown(u32),
+}
+
+impl BinaryType {
+    /// Converts a raw 32-bit PIT binary type discriminant into a `BinaryType`.
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::ApplicationProcessor,
+            1 => Self::CommunicationProcessor,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Returns the raw 32-bit discriminant for this binary type.
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            Self::ApplicationProcessor => 0,
+            Self::CommunicationProcessor => 1,
+            Self::Unknown(raw) => raw,
+        }
+    }
 }
 
 /// Represents the physical flash/storage media type on the device.
-#[derive(BinRead, BinWrite, Copy, Clone, Debug)]
-#[brw(repr = u32)]
+#[derive(BinRead, BinWrite, PartialEq, Eq, Copy, Clone, Debug)]
+#[br(map = Self::from_raw)]
+#[bw(map = |x: &Self| x.as_raw())]
+#[non_exhaustive]
 pub enum DeviceType {
     /// OneNAND flash storage.
-    OneNand = 0,
+    OneNand,
     /// Standard file-system or FAT partition.
-    File = 1,
+    File,
     /// MultiMediaCard / eMMC flash storage (sector size of 512 bytes).
-    MMC = 2,
+    MMC,
     /// All storage devices.
-    All = 3,
+    All,
     /// Universal Flash Storage (sector size of 4096 bytes).
-    UFS = 8,
+    UFS,
+    /// Unrecognized storage media type discriminant.
+    ///
+    /// Known discriminants should be constructed via their named variants or [`Self::from_raw`].
+    Unknown(u32),
+}
+
+impl DeviceType {
+    /// Converts a raw 32-bit PIT device type discriminant into a `DeviceType`.
+    pub const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::OneNand,
+            1 => Self::File,
+            2 => Self::MMC,
+            3 => Self::All,
+            8 => Self::UFS,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// Returns the raw 32-bit discriminant for this device type.
+    pub const fn as_raw(self) -> u32 {
+        match self {
+            Self::OneNand => 0,
+            Self::File => 1,
+            Self::MMC => 2,
+            Self::All => 3,
+            Self::UFS => 8,
+            Self::Unknown(raw) => raw,
+        }
+    }
 }
 
 /// Partition block properties and flags.
 #[bitfield(bits = 32)]
-#[derive(BinRead, BinWrite, Copy, Clone, Default)]
+#[derive(BinRead, BinWrite, Copy, Clone, Default, Debug, PartialEq, Eq)]
 #[br(map = |x: u32| Self::from_bytes(x.to_le_bytes()))]
 #[bw(map = |x: &Self| u32::from_le_bytes(x.into_bytes()))]
 pub struct Attribute {
@@ -111,7 +164,7 @@ pub struct Attribute {
 
 /// Partition update and firmware attribute flags.
 #[bitfield(bits = 32)]
-#[derive(BinRead, BinWrite, Copy, Clone, Default)]
+#[derive(BinRead, BinWrite, Copy, Clone, Default, Debug, PartialEq, Eq)]
 #[br(map = |x: u32| Self::from_bytes(x.to_le_bytes()))]
 #[bw(map = |x: &Self| u32::from_le_bytes(x.into_bytes()))]
 pub struct UpdateAttribute {
@@ -126,6 +179,7 @@ pub struct UpdateAttribute {
 /// Represents an individual partition entry in the Partition Information Table (PIT).
 #[binrw]
 #[brw(little)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PitEntry {
     /// Target processor for the partition.
     pub binary_type: BinaryType,
@@ -146,75 +200,36 @@ pub struct PitEntry {
     /// Obsolete file size field.
     pub file_size: u32,
     /// Name of the partition.
-    pub partition_name: FixedString<PARTITION_NAME_LENGTH>,
+    #[br(map = parse_fixed_string::<PARTITION_NAME_LENGTH>)]
+    #[bw(try_map = |s: &String| write_fixed_string::<PARTITION_NAME_LENGTH>(s))]
+    pub partition_name: String,
     /// Target flashing image filename.
-    pub flash_filename: FixedString<FLASH_FILENAME_LENGTH>,
+    #[br(map = parse_fixed_string::<FLASH_FILENAME_LENGTH>)]
+    #[bw(try_map = |s: &String| write_fixed_string::<FLASH_FILENAME_LENGTH>(s))]
+    pub flash_filename: String,
     /// FOTA payload package filename.
-    pub fota_filename: FixedString<FOTA_FILENAME_LENGTH>,
+    #[br(map = parse_fixed_string::<FOTA_FILENAME_LENGTH>)]
+    #[bw(try_map = |s: &String| write_fixed_string::<FOTA_FILENAME_LENGTH>(s))]
+    pub fota_filename: String,
 }
 
 impl PitEntry {
-    /// Calculates the size of the partition in bytes based on sector counts of MMC (512B) or UFS (4096B).
-    pub fn partition_size(&self) -> u64 {
+    /// Calculates the size of the partition in bytes based on sector counts of MMC (512B) or UFS (4096B),
+    /// or `None` for storage types without a fixed sector size.
+    pub fn partition_size(&self) -> Option<u64> {
         let block_size = match self.device_type {
             DeviceType::MMC => 512,
             DeviceType::UFS => 4096,
-            _ => {
-                return 0;
-            }
+            _ => return None,
         };
-        block_size * self.block_count as u64
-    }
-
-    /// Returns whether this is the dynamic `SUPER` partition, identified by its
-    /// partition name or its `super.img` flash file name. Names are compared
-    /// ignoring case.
-    pub fn is_super(&self) -> bool {
-        self.partition_name
-            .to_string_lossy()
-            .eq_ignore_ascii_case("SUPER")
-            || self
-                .flash_filename
-                .to_string_lossy()
-                .eq_ignore_ascii_case("super.img")
-    }
-
-    /// Returns whether this is a boot partition: `BOOT`, or its A/B slots `BOOT_A`
-    /// and `BOOT_B`. Names are compared ignoring case.
-    pub fn is_boot(&self) -> bool {
-        self.has_slotted_name("BOOT")
-    }
-
-    /// Returns whether this is the top-level vbmeta partition: `VBMETA`, or its A/B
-    /// slots `VBMETA_A` and `VBMETA_B`. Names are compared ignoring case.
-    pub fn is_top_level_vbmeta(&self) -> bool {
-        self.has_slotted_name("VBMETA")
-    }
-
-    /// Returns whether the partition name ends with `VBMETA`, `VBMETA_A` or `VBMETA_B`,
-    /// ignoring case. This includes the top-level vbmeta partition and prefixed ones
-    /// like `GUEST_VBMETA_A`, but not partitions that only start with it, like
-    /// `VBMETA_SYSTEM`.
-    pub fn is_vbmeta(&self) -> bool {
-        let name = self.partition_name.to_string_lossy().to_ascii_uppercase();
-        ["VBMETA", "VBMETA_A", "VBMETA_B"]
-            .iter()
-            .any(|suffix| name.ends_with(suffix))
-    }
-
-    /// Returns whether the partition name is `base`, or `base` with an `_A` or `_B`
-    /// slot suffix, ignoring case.
-    fn has_slotted_name(&self, base: &str) -> bool {
-        let name = self.partition_name.to_string_lossy();
-        ["", "_A", "_B"]
-            .iter()
-            .any(|slot| name.eq_ignore_ascii_case(&format!("{base}{slot}")))
+        Some(u64::from(self.block_count) * block_size)
     }
 }
 
 /// Represents the parsed layout and headers of a Partition Information Table (PIT).
 #[binrw]
 #[brw(little)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PitData {
     /// Magic identifier for verification (always 0x12349876).
     #[br(temp, assert(magic == FILE_IDENTIFIER))]
@@ -225,9 +240,13 @@ pub struct PitData {
     #[bw(calc = entries.len() as u32)]
     entry_count: u32,
     /// Device project name / tag (validated by bootloader as "Invalid PIT Project Name").
-    pub project_name: FixedString<8>,
+    #[br(map = parse_fixed_string::<PROJECT_NAME_LENGTH>)]
+    #[bw(try_map = |s: &String| write_fixed_string::<PROJECT_NAME_LENGTH>(s))]
+    pub project_name: String,
     /// CPU or bootloader target hardware tag.
-    pub cpu_bl_id: FixedString<8>,
+    #[br(map = parse_fixed_string::<CPU_BL_ID_LENGTH>)]
+    #[bw(try_map = |s: &String| write_fixed_string::<CPU_BL_ID_LENGTH>(s))]
+    pub cpu_bl_id: String,
     /// Logical partition units count.
     pub lu_count: u16,
     /// The collection of partition records.
@@ -238,7 +257,7 @@ pub struct PitData {
 
 impl PitData {
     /// Parses binary PIT bytes into a structured `PitData` instance.
-    pub fn new(data: &[u8]) -> Result<Self, binrw::Error> {
+    pub fn from_bytes(data: &[u8]) -> Result<Self, binrw::Error> {
         if data.len() < 8 {
             return Err(binrw::Error::Io(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -247,7 +266,15 @@ impl PitData {
         }
 
         let entry_count = u32::from_le_bytes(data[4..8].try_into().unwrap());
-        let expected_size = HEADER_DATA_SIZE as usize + (entry_count as usize * DATA_SIZE);
+        let expected_size = (entry_count as usize)
+            .checked_mul(DATA_SIZE)
+            .and_then(|n| (HEADER_DATA_SIZE as usize).checked_add(n))
+            .ok_or_else(|| {
+                binrw::Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("PIT entry count ({entry_count}) overflows buffer size"),
+                ))
+            })?;
 
         if data.len() < expected_size {
             return Err(binrw::Error::Io(std::io::Error::new(
@@ -272,11 +299,9 @@ impl PitData {
             .iter()
             .find(|e| e.partition_name == name)
             .or_else(|| {
-                self.entries.iter().find(|e| {
-                    e.partition_name
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(name)
-                })
+                self.entries
+                    .iter()
+                    .find(|e| e.partition_name.eq_ignore_ascii_case(name))
             })
     }
 
@@ -287,15 +312,13 @@ impl PitData {
 
     /// Finds a partition entry by the name of the file flashed to it, ignoring case.
     pub fn find_entry_by_flash_filename(&self, filename: &str) -> Option<&PitEntry> {
-        self.entries.iter().find(|e| {
-            e.flash_filename
-                .to_string_lossy()
-                .eq_ignore_ascii_case(filename)
-        })
+        self.entries
+            .iter()
+            .find(|e| e.flash_filename.eq_ignore_ascii_case(filename))
     }
 
     /// Packs and serializes the structured PIT representation back into standard binary bytes.
-    pub fn pack(&self) -> Result<Vec<u8>, binrw::Error> {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, binrw::Error> {
         let mut cursor = Cursor::new(Vec::new());
         self.write(&mut cursor)?;
         Ok(cursor.into_inner())
@@ -316,11 +339,13 @@ impl std::fmt::Display for PitData {
             let binary_type_str = match entry.binary_type {
                 BinaryType::ApplicationProcessor => "AP",
                 BinaryType::CommunicationProcessor => "CP",
+                BinaryType::Unknown(_) => "Unknown",
             };
             writeln!(
                 f,
                 "Binary Type: {} ({})",
-                entry.binary_type as u32, binary_type_str
+                entry.binary_type.as_raw(),
+                binary_type_str
             )?;
 
             let device_type_str = match entry.device_type {
@@ -329,11 +354,13 @@ impl std::fmt::Display for PitData {
                 DeviceType::MMC => "MMC",
                 DeviceType::All => "All (?)",
                 DeviceType::UFS => "UFS",
+                DeviceType::Unknown(_) => "Unknown",
             };
             writeln!(
                 f,
                 "Device Type: {} ({})",
-                entry.device_type as u32, device_type_str
+                entry.device_type.as_raw(),
+                device_type_str
             )?;
 
             writeln!(f, "Partition ID: {}", entry.partition_id)?;
@@ -395,8 +422,8 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/test-data/Q7MQ_EUR_OPENX.pit"
         ));
-        let pit_data = PitData::new(original_bytes).expect("Failed to parse original PIT");
-        let repacked_bytes = pit_data.pack().expect("Failed to repack PIT");
+        let pit_data = PitData::from_bytes(original_bytes).expect("Failed to parse original PIT");
+        let repacked_bytes = pit_data.to_bytes().expect("Failed to repack PIT");
 
         let entry_count = u32::from_le_bytes(original_bytes[4..8].try_into().unwrap());
         let expected_data_size = HEADER_DATA_SIZE as usize + (entry_count as usize * DATA_SIZE);
@@ -406,21 +433,21 @@ mod tests {
 
         // Note: The original file contains an appended 512-byte Samsung cryptographic
         // signature ("SignerVer02...") at the end, which is ignored by PitData during
-        // parsing and not serialized by PitData::pack(). We verify that the actual
+        // parsing and not serialized by PitData::to_bytes(). We verify that the actual
         // PIT data itself matches the original file exactly byte-for-byte.
         assert_eq!(&repacked_bytes, &original_bytes[..expected_data_size]);
     }
 
     #[test]
     fn test_find_entries() {
-        let pit_data = PitData::new(include_bytes!(concat!(
+        let pit_data = PitData::from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/test-data/Q7MQ_EUR_OPENX.pit"
         )))
         .unwrap();
 
         let entry = pit_data.find_entry_by_flash_filename("SUPER.IMG").unwrap();
-        assert_eq!(entry.partition_name.to_string_lossy(), "SUPER");
+        assert_eq!(entry.partition_name, "SUPER");
         assert_eq!(
             pit_data.find_entry_by_name("SUPER").unwrap().partition_id,
             entry.partition_id
@@ -429,8 +456,7 @@ mod tests {
             pit_data
                 .find_entry_by_id(entry.partition_id)
                 .unwrap()
-                .partition_name
-                .to_string_lossy(),
+                .partition_name,
             "SUPER"
         );
         assert!(
@@ -443,14 +469,14 @@ mod tests {
     #[test]
     fn test_find_entry_by_name_ignores_case() {
         // MediaTek devices like the Galaxy A14 4G use lowercase partition names
-        let pit_data = PitData::new(include_bytes!(concat!(
+        let pit_data = PitData::from_bytes(include_bytes!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/test-data/A14M_MEA_OPEN.pit"
         )))
         .unwrap();
         for name in ["init_boot", "INIT_BOOT", "Init_Boot"] {
             let entry = pit_data.find_entry_by_name(name).unwrap();
-            assert_eq!(entry.partition_name.to_string_lossy(), "init_boot");
+            assert_eq!(entry.partition_name, "init_boot");
         }
         assert!(pit_data.find_entry_by_name("init_boo").is_none());
 
@@ -464,11 +490,6 @@ mod tests {
     }
 
     fn entry(partition_name: &str, flash_filename: &str) -> PitEntry {
-        fn fixed<const LEN: usize>(s: &str) -> FixedString<LEN> {
-            let mut data = [0u8; LEN];
-            data[..s.len()].copy_from_slice(s.as_bytes());
-            FixedString { data }
-        }
         PitEntry {
             binary_type: BinaryType::ApplicationProcessor,
             device_type: DeviceType::UFS,
@@ -479,35 +500,118 @@ mod tests {
             block_count: 0,
             file_offset: 0,
             file_size: 0,
-            partition_name: fixed(partition_name),
-            flash_filename: fixed(flash_filename),
-            fota_filename: Default::default(),
+            partition_name: partition_name.to_string(),
+            flash_filename: flash_filename.to_string(),
+            fota_filename: String::new(),
         }
     }
 
     #[test]
-    fn test_partition_roles() {
-        assert!(entry("SUPER", "super.img").is_super());
-        assert!(entry("super", "").is_super());
-        assert!(entry("DYNAMIC", "SUPER.IMG").is_super());
-        assert!(!entry("SYSTEM", "system.img").is_super());
+    fn test_fixed_string_serialization_limits() {
+        assert_eq!(parse_fixed_string([0u8; 8]), "");
+        assert_eq!(parse_fixed_string(*b"COM_TAR2"), "COM_TAR2");
+        assert_eq!(parse_fixed_string([b'A', 0, b'X', 0]), "A");
+        assert_eq!(
+            parse_fixed_string([b'O', b'K', 0xFF, 0, 0, 0, 0, 0]),
+            "OK\u{FFFD}"
+        );
 
-        for name in ["BOOT", "boot_a", "BOOT_B"] {
-            assert!(entry(name, "").is_boot(), "{name}");
-        }
-        for name in ["INIT_BOOT", "BOOT_C", "BOOTLOADER"] {
-            assert!(!entry(name, "").is_boot(), "{name}");
-        }
+        let mut pit = PitData {
+            project_name: "12345678".to_string(),
+            cpu_bl_id: "SM8750".to_string(),
+            lu_count: 1,
+            entries: vec![entry("BOOT_A", "boot.img")],
+        };
+        let bytes = pit.to_bytes().unwrap();
+        let reparsed = PitData::from_bytes(&bytes).unwrap();
+        assert_eq!(reparsed, pit);
 
-        for name in ["VBMETA", "vbmeta_a", "VBMETA_B"] {
-            let entry = entry(name, "");
-            assert!(entry.is_top_level_vbmeta() && entry.is_vbmeta(), "{name}");
-        }
-        let guest = entry("GUEST_VBMETA_A", "");
-        assert!(guest.is_vbmeta() && !guest.is_top_level_vbmeta());
-        for name in ["VBMETA_SYSTEM", "VBMETA_SYSTEM_A"] {
-            let entry = entry(name, "");
-            assert!(!entry.is_vbmeta() && !entry.is_top_level_vbmeta(), "{name}");
+        pit.project_name = "123456789".to_string();
+        assert!(pit.to_bytes().is_err());
+
+        pit.project_name = "AB\0CD".to_string();
+        assert!(pit.to_bytes().is_err());
+    }
+
+    #[test]
+    fn test_unknown_enum_discriminants_and_round_trip() {
+        let mut pit = PitData::from_bytes(include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/test-data/M3_EUR_OPEN_4G.pit"
+        )))
+        .unwrap();
+        pit.entries[0].binary_type = BinaryType::Unknown(0xDEAD_BEEF);
+        pit.entries[0].device_type = DeviceType::Unknown(42);
+
+        let bytes = pit.to_bytes().unwrap();
+        let reparsed = PitData::from_bytes(&bytes).unwrap();
+        assert_eq!(reparsed, pit);
+        assert_eq!(reparsed.entries[0].binary_type.as_raw(), 0xDEAD_BEEF);
+        assert_eq!(reparsed.entries[0].device_type.as_raw(), 42);
+
+        let rendered = format!("{reparsed}");
+        assert!(rendered.contains(&format!("Binary Type: {} (Unknown)", 0xDEAD_BEEFu32)));
+        assert!(rendered.contains("Device Type: 42 (Unknown)"));
+    }
+
+    #[test]
+    fn test_partition_size_option() {
+        let mut e = entry("TEST", "test.img");
+        e.device_type = DeviceType::MMC;
+        e.block_count = 10;
+        assert_eq!(e.partition_size(), Some(5120));
+
+        e.device_type = DeviceType::UFS;
+        e.block_count = 0;
+        assert_eq!(e.partition_size(), Some(0));
+
+        for dt in [
+            DeviceType::OneNand,
+            DeviceType::File,
+            DeviceType::All,
+            DeviceType::Unknown(99),
+        ] {
+            e.device_type = dt;
+            e.block_count = 100;
+            assert_eq!(e.partition_size(), None);
         }
     }
+
+    #[test]
+    fn test_enum_raw_conversions_and_endianness() {
+        for raw in [0, 1, 2, 3, 8, 99, 0xDEAD_BEEF] {
+            let bt = BinaryType::from_raw(raw);
+            assert_eq!(bt.as_raw(), raw);
+            let mut bytes = Vec::new();
+            bt.write_le(&mut Cursor::new(&mut bytes)).unwrap();
+            assert_eq!(bytes, raw.to_le_bytes());
+            assert_eq!(BinaryType::read_le(&mut Cursor::new(&bytes)).unwrap(), bt);
+
+            let dt = DeviceType::from_raw(raw);
+            assert_eq!(dt.as_raw(), raw);
+            bytes.clear();
+            dt.write_le(&mut Cursor::new(&mut bytes)).unwrap();
+            assert_eq!(bytes, raw.to_le_bytes());
+            assert_eq!(DeviceType::read_le(&mut Cursor::new(&bytes)).unwrap(), dt);
+        }
+    }
+
+    #[test]
+    fn test_overflow_entry_count_rejected() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&FILE_IDENTIFIER.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        let err = PitData::from_bytes(&buf).unwrap_err();
+        let expected_kind = if cfg!(target_pointer_width = "32") {
+            std::io::ErrorKind::InvalidData
+        } else {
+            std::io::ErrorKind::UnexpectedEof
+        };
+        assert!(matches!(err, binrw::Error::Io(e) if e.kind() == expected_kind));
+    }
 }
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

@@ -41,7 +41,7 @@ pub(crate) const A14M_PIT: &[u8] = include_bytes!(concat!(
 
 /// Parses [`Q7MQ_PIT`].
 pub(crate) fn ab_pit_data() -> PitData {
-    PitData::new(Q7MQ_PIT).unwrap()
+    PitData::from_bytes(Q7MQ_PIT).unwrap()
 }
 
 /// Finds a PIT entry that is known to exist.

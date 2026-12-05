@@ -12,7 +12,6 @@ keywords = ["samsung", "firmware"]
 samloader-fus = { workspace = true }
 samloader-pit = { workspace = true }
 samloader-odin = { workspace = true, default-features = false }
-binrw = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 indicatif = { workspace = true }
 cfg-if = { workspace = true }

@@ -64,7 +64,7 @@ fn skipped_names(targets: &[&str]) -> Result<Vec<String>, FlashError> {
         .entries
         .iter()
         .filter(|e| skipped_ids.contains(&e.partition_id))
-        .map(|e| e.partition_name.to_string_lossy().into_owned())
+        .map(|e| e.partition_name.clone())
         .collect();
     names.sort();
     Ok(names)
@@ -140,7 +140,7 @@ fn test_resolve_drops_skipped_partitions() {
         let names: Vec<String> = plan
             .payloads
             .iter()
-            .map(|p| p.pit_entry.partition_name.to_string_lossy().into_owned())
+            .map(|p| p.pit_entry.partition_name.clone())
             .collect();
         assert_eq!(names, ["DTBO_A"]);
     });
@@ -344,7 +344,7 @@ fn test_rewrite_vbmeta_payloads_boot_without_vbmeta_partition() {
 
     // M3_EUR_OPEN_4G.pit has no vbmeta partition, so the vbmeta in boot's footer
     // is rewritten. A boot image without an AVB footer is rejected.
-    let pit_data = PitData::new(M3_PIT).unwrap();
+    let pit_data = PitData::from_bytes(M3_PIT).unwrap();
 
     let boot = boot_image(0x1000);
 
@@ -441,7 +441,7 @@ fn test_execute_invalid_vbmeta_does_not_flash_pit() {
 #[test]
 fn test_execute_matches_partition_names_ignoring_case() {
     // The Galaxy A14 4G (MediaTek) uses lowercase partition names
-    let pit_data = PitData::new(A14M_PIT).unwrap();
+    let pit_data = PitData::from_bytes(A14M_PIT).unwrap();
     let init_boot_id = find_entry(&pit_data, "init_boot").partition_id;
 
     for name in ["init_boot", "INIT_BOOT"] {
@@ -1002,8 +1002,7 @@ fn test_resolve_last_writer_wins() {
         .find_entry_by_flash_filename("boot.img")
         .unwrap()
         .partition_name
-        .to_string_lossy()
-        .into_owned();
+        .clone();
 
     futures::executor::block_on(async {
         let packages = || {
@@ -1155,5 +1154,48 @@ fn test_execute_ends_session_before_rebooting() {
             run(packages, RebootMode::None).last(),
             Some(&MockEvent::EndSession)
         );
+    }
+}
+
+#[test]
+fn test_partition_roles() {
+    use samloader_pit::{BinaryType, DeviceType};
+
+    let entry = |partition_name: &str, flash_filename: &str| PitEntry {
+        binary_type: BinaryType::ApplicationProcessor,
+        device_type: DeviceType::UFS,
+        partition_id: 0,
+        attributes: Default::default(),
+        update_attributes: Default::default(),
+        start_block: 0,
+        block_count: 0,
+        file_offset: 0,
+        file_size: 0,
+        partition_name: partition_name.to_string(),
+        flash_filename: flash_filename.to_string(),
+        fota_filename: String::new(),
+    };
+
+    assert!(entry("SUPER", "super.img").is_super());
+    assert!(entry("super", "").is_super());
+    assert!(entry("DYNAMIC", "SUPER.IMG").is_super());
+    assert!(!entry("SYSTEM", "system.img").is_super());
+
+    for name in ["BOOT", "boot_a", "BOOT_B"] {
+        assert!(entry(name, "").is_boot(), "{name}");
+    }
+    for name in ["INIT_BOOT", "BOOT_C", "BOOTLOADER"] {
+        assert!(!entry(name, "").is_boot(), "{name}");
+    }
+
+    for name in ["VBMETA", "vbmeta_a", "VBMETA_B"] {
+        let entry = entry(name, "");
+        assert!(entry.is_top_level_vbmeta() && entry.is_vbmeta(), "{name}");
+    }
+    let guest = entry("GUEST_VBMETA_A", "");
+    assert!(guest.is_vbmeta() && !guest.is_top_level_vbmeta());
+    for name in ["VBMETA_SYSTEM", "VBMETA_SYSTEM_A"] {
+        let entry = entry(name, "");
+        assert!(!entry.is_vbmeta() && !entry.is_top_level_vbmeta(), "{name}");
     }
 }

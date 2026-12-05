@@ -466,7 +466,9 @@ mod tests {
     #[test]
     fn test_slice_commit_layout_selection() {
         // The test PITs only have AP partitions, so one of them stands in for a modem
-        let mut entries = PitData::new(crate::test_util::M3_PIT).unwrap().entries;
+        let mut entries = PitData::from_bytes(crate::test_util::M3_PIT)
+            .unwrap()
+            .entries;
         let ap_entry = entries.pop().unwrap();
         let mut modem_entry = entries.pop().unwrap();
         modem_entry.binary_type = BinaryType::CommunicationProcessor;

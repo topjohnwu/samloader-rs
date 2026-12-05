@@ -809,8 +809,8 @@ mod tests {
             // 3. Download PIT (Q7MQ_EUR_OPENX.pit is 18492 bytes)
             let pit_bytes = session.receive_pit_info().await.unwrap();
             assert_eq!(pit_bytes.len(), 18492);
-            let pit = PitData::new(&pit_bytes).unwrap();
-            assert_eq!(pit.cpu_bl_id.to_string_lossy(), "SM8750");
+            let pit = PitData::from_bytes(&pit_bytes).unwrap();
+            assert_eq!(pit.cpu_bl_id, "SM8750");
 
             // 4. Opcode 0x69 in-session DeviceInfo
             let session_info = session.dump_device_info().await.unwrap();
@@ -843,8 +843,8 @@ mod tests {
             // 3. Download PIT (M3_EUR_OPEN_4G.pit is 2924 bytes, 20 entries)
             let pit_bytes = session.receive_pit_info().await.unwrap();
             assert_eq!(pit_bytes.len(), 2924);
-            let pit = PitData::new(&pit_bytes).unwrap();
-            assert_eq!(pit.cpu_bl_id.to_string_lossy(), "Mx-MDM");
+            let pit = PitData::from_bytes(&pit_bytes).unwrap();
+            assert_eq!(pit.cpu_bl_id, "Mx-MDM");
             assert_eq!(pit.entries.len(), 20);
 
             // Verify key partitions from sboot / M3 PIT

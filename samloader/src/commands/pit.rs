@@ -58,14 +58,14 @@ pub(crate) async fn print(
         f.read_to_end(&mut buffer)
             .map_err(|_| format!("Failed to read file \"{}\"", file))?;
 
-        let pit_data = PitData::new(&buffer).map_err(|_| "Failed to unpack PIT file!")?;
+        let pit_data = PitData::from_bytes(&buffer).map_err(|_| "Failed to unpack PIT file!")?;
         println!("{}", pit_data);
         return Ok(());
     }
 
     with_device_pit(&args.odin, usb_backend, verbose, |device_pit| {
         let pit_data =
-            PitData::new(&device_pit).map_err(|_| "Failed to unpack device's PIT file!")?;
+            PitData::from_bytes(&device_pit).map_err(|_| "Failed to unpack device's PIT file!")?;
         println!("{}", pit_data);
         Ok(())
     })

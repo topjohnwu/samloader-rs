@@ -61,12 +61,10 @@ impl FlashOptions {
             let names = ["", "_A", "_B"].map(|slot| format!("{target}{slot}"));
             let mut matched = false;
             for entry in &pit_data.entries {
-                let partition_name = entry.partition_name.to_string_lossy();
-                if entry
-                    .flash_filename
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&filename)
-                    || names.iter().any(|n| partition_name.eq_ignore_ascii_case(n))
+                if entry.flash_filename.eq_ignore_ascii_case(&filename)
+                    || names
+                        .iter()
+                        .any(|n| entry.partition_name.eq_ignore_ascii_case(n))
                 {
                     skipped_ids.insert(entry.partition_id);
                     matched = true;
@@ -268,7 +266,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> FlashRe
         let index = PackageIndex::scan(&mut readers.packages, pit.is_none()).await?;
         let pit = pit.or(index.pit_bytes);
         if let Some(pit_bytes) = &pit {
-            PitData::new(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
+            PitData::from_bytes(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
         }
 
         let mut images = Vec::with_capacity(index.entries.len() + readers.partitions.len());
@@ -351,6 +349,52 @@ impl Target {
             Self::PartitionId(_) => false,
         }
     }
+}
+
+/// Odin/AVB partition role classification for [`PitEntry`].
+trait PitEntryExt {
+    /// Whether this is the dynamic `SUPER` partition, identified by its
+    /// partition name or its `super.img` flash file name (case-insensitive).
+    fn is_super(&self) -> bool;
+    /// Whether this is a boot partition (`BOOT`, `BOOT_A`, or `BOOT_B`, case-insensitive).
+    fn is_boot(&self) -> bool;
+    /// Whether this is the top-level vbmeta partition (`VBMETA`, `VBMETA_A`, or
+    /// `VBMETA_B`, case-insensitive).
+    fn is_top_level_vbmeta(&self) -> bool;
+    /// Whether the partition name ends with `VBMETA`, `VBMETA_A`, or `VBMETA_B`
+    /// (case-insensitive), matching prefixed ones like `GUEST_VBMETA_A` but not
+    /// `VBMETA_SYSTEM`.
+    fn is_vbmeta(&self) -> bool;
+}
+
+impl PitEntryExt for PitEntry {
+    fn is_super(&self) -> bool {
+        self.partition_name.eq_ignore_ascii_case("SUPER")
+            || self.flash_filename.eq_ignore_ascii_case("super.img")
+    }
+
+    fn is_boot(&self) -> bool {
+        has_slotted_name(self, "BOOT")
+    }
+
+    fn is_top_level_vbmeta(&self) -> bool {
+        has_slotted_name(self, "VBMETA")
+    }
+
+    fn is_vbmeta(&self) -> bool {
+        let name = self.partition_name.to_ascii_uppercase();
+        ["VBMETA", "VBMETA_A", "VBMETA_B"]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    }
+}
+
+fn has_slotted_name(entry: &PitEntry, base: &str) -> bool {
+    ["", "_A", "_B"].iter().any(|slot| {
+        entry
+            .partition_name
+            .eq_ignore_ascii_case(&format!("{base}{slot}"))
+    })
 }
 
 /// An input image collected without a PIT.
@@ -492,7 +536,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         // resolving against the device's PIT.
         let local_pit = self.pit.take();
         if let Some(pit_bytes) = &local_pit {
-            let pit_data = PitData::new(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
+            let pit_data = PitData::from_bytes(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
             self.resolve(&pit_data, false).await?;
             self.prepare_device(session).await?;
 
@@ -503,7 +547,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
 
         progress::println("Downloading device's PIT file");
         let pit_buffer = session.receive_pit_info().await?;
-        let device_pit = PitData::new(&pit_buffer).map_err(FlashError::PitUnpackFailed)?;
+        let device_pit = PitData::from_bytes(&pit_buffer).map_err(FlashError::PitUnpackFailed)?;
         let plan = self.resolve(&device_pit, true).await?;
         if local_pit.is_none() {
             self.prepare_device(session).await?;
@@ -581,7 +625,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                 if report {
                     progress::println(&format!(
                         "Skipping {} (excluded by skip filter)",
-                        pit_entry.partition_name.to_string_lossy()
+                        pit_entry.partition_name
                     ));
                 }
                 false
@@ -600,13 +644,14 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         };
         for (pit_entry, index) in unique_candidates {
             let image = self.images[index].image.clone();
-            if !self.options.skip_size_check {
-                let partition_size = pit_entry.partition_size();
-                if partition_size > 0 && image.uncompressed_size() > partition_size {
-                    return Err(FlashError::PartitionTooSmall(
-                        pit_entry.partition_name.to_string_lossy().into_owned(),
-                    ));
-                }
+            if !self.options.skip_size_check
+                && let Some(partition_size) = pit_entry.partition_size()
+                && partition_size > 0
+                && image.uncompressed_size() > partition_size
+            {
+                return Err(FlashError::PartitionTooSmall(
+                    pit_entry.partition_name.clone(),
+                ));
             }
             plan.payloads
                 .push(FirmwarePartitionPayload { pit_entry, image });
@@ -644,7 +689,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                 continue;
             };
 
-            let name = pit_entry.partition_name.to_string_lossy();
+            let name = pit_entry.partition_name.as_str();
             let rewrite_err = |e| FlashError::VbmetaRewriteFailed(name.to_string(), e);
 
             // The patched image is sent uncompressed, bypassing LZ4 passthrough
@@ -756,21 +801,21 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         }
 
         for (planned, index) in plan.payloads.into_iter().zip(plan.image_indices) {
-            let name = planned.pit_entry.partition_name.to_string_lossy();
+            let name = planned.pit_entry.partition_name.as_str();
             let display_name = &self.images[index].display_name;
             let partition_size = planned.image.uncompressed_size();
 
             progress::on_event(FlashEvent::PartitionStart {
-                name: &name,
+                name,
                 size: partition_size,
             });
 
             if let Err(e) = planned.send(session, &mut self.readers, display_name).await {
-                progress::on_event(FlashEvent::PartitionFail(&name));
+                progress::on_event(FlashEvent::PartitionFail(name));
                 return Err(e);
             }
 
-            progress::on_event(FlashEvent::PartitionEnd(&name));
+            progress::on_event(FlashEvent::PartitionEnd(name));
         }
 
         session.finish(self.options.reboot_mode).await?;
