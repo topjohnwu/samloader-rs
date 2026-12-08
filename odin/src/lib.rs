@@ -35,7 +35,7 @@ pub mod usb;
 mod test_util;
 
 pub use device_info::{DeviceInfo, SessionDeviceInfo};
-pub use error::{FlashError, LokeError, OdinError, SendPartitionError};
+pub use error::{FlashError, LokeError, OdinError};
 pub use firmware::verify_md5_footer;
 pub use flash::{FlashRequest, PartitionTarget, PreparedFlash};
 pub use modem::{DownloadModeReboot, reboot_download};

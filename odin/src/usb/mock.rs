@@ -769,7 +769,7 @@ impl UsbTransfer for MockBackend {
 mod tests {
     use super::*;
     use crate::error::OdinError;
-    use crate::session::OdinConnection;
+    use crate::session::{OdinConnection, RebootMode};
     use samloader_pit::{BinaryType, PitData};
 
     #[test]
@@ -805,8 +805,8 @@ mod tests {
             // 5. Dynamic partition check
             assert!(session.check_super_size(1024 * 1024 * 100).await.is_ok());
 
-            // 6. Session close
-            let _ = session.close().await.unwrap();
+            // 6. Session finish
+            session.finish(RebootMode::None).await.unwrap();
         });
     }
 
@@ -843,8 +843,8 @@ mod tests {
             // 5. Dynamic partition check (0x6a) is rejected on legacy bootloader
             assert!(session.check_super_size(1024).await.is_err());
 
-            // 6. Close session
-            let _ = session.close().await.unwrap();
+            // 6. Finish session
+            session.finish(RebootMode::None).await.unwrap();
         });
     }
 }

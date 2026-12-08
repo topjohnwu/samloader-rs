@@ -208,23 +208,23 @@ impl OdinSession {
     /// Maximum size of a slice, which the bootloader stages in memory before
     /// committing it (30 MiB, 0x1E00000, as in odin4). For LZ4-compressed
     /// slices, this limits the decompressed size.
-    pub const MAX_SLICE_SIZE: usize = 30 * 1024 * 1024;
+    pub(crate) const MAX_SLICE_SIZE: usize = 30 * 1024 * 1024;
 
     /// Ends the active flashing session on the device.
-    pub async fn end_session(&mut self) -> Result<(), OdinError> {
+    async fn end_session(&mut self) -> Result<(), OdinError> {
         progress::on_event(FlashEvent::SessionEnd);
 
         let cmd = Command::close_connection();
         self.request_ok(&cmd, COMMAND_TIMEOUT).await
     }
 
-    /// Ends the session, then reboots the device as requested.
+    /// Ends the session and reboots the device as requested, consuming the session.
     ///
     /// Like Heimdall, the session is always ended before rebooting, so the
     /// bootloader completes the session before the device goes down. The
     /// reboot is attempted even if ending the session fails, and the first
     /// error is returned.
-    pub async fn finish(&mut self, reboot_mode: RebootMode) -> Result<(), OdinError> {
+    pub async fn finish(mut self, reboot_mode: RebootMode) -> Result<(), OdinError> {
         let ended = self.end_session().await;
         let rebooted = match reboot_mode {
             RebootMode::Normal => self.reboot_device().await,
@@ -235,19 +235,13 @@ impl OdinSession {
     }
 
     /// Reboots the device normally out of Download Mode.
-    ///
-    /// This does not end the session first; use [`finish`](Self::finish) to
-    /// end the session and reboot.
-    pub async fn reboot_device(&mut self) -> Result<(), OdinError> {
+    async fn reboot_device(&mut self) -> Result<(), OdinError> {
         self.reboot_with_command(&Command::reboot_device(), false)
             .await
     }
 
     /// Reboots the device back into Download Mode.
-    ///
-    /// This does not end the session first; use [`finish`](Self::finish) to
-    /// end the session and reboot.
-    pub async fn reboot_to_download(&mut self) -> Result<(), OdinError> {
+    async fn reboot_to_download(&mut self) -> Result<(), OdinError> {
         self.reboot_with_command(&Command::reboot_to_download(), true)
             .await
     }
@@ -274,17 +268,6 @@ impl OdinSession {
             .await;
 
         Ok(())
-    }
-
-    /// Ends the session and returns the underlying connection.
-    pub async fn close(mut self) -> Result<OdinConnection, OdinError> {
-        self.end_session().await?;
-        Ok(self.connection)
-    }
-
-    /// Consumes the session and returns the underlying connection without sending an end-session packet.
-    pub fn into_connection(self) -> OdinConnection {
-        self.connection
     }
 
     /// Whether each Odin request packet must be followed by an empty packet (ZLP).
@@ -475,7 +458,7 @@ impl OdinSession {
 
     /// Dumps device diagnostic and identity information using in-session Opcode 0x69.
     ///
-    /// Available on bootloader protocol version >= 4. Kept as reference for mid-session inspection.
+    /// Available on bootloader protocol version >= 4.
     pub async fn dump_device_info(&mut self) -> Result<SessionDeviceInfo, OdinError> {
         let cmd = Command::device_info_dump();
         let total_bytes = self.request_and_response(&cmd, COMMAND_TIMEOUT).await? as usize;
@@ -546,14 +529,14 @@ impl OdinSession {
     /// Bootloaders without Samsung's Data Dynamic Partition (DDP) feature
     /// reject the check even then, so it should only be sent for super images
     /// with a DDP `super_used_size`.
-    pub fn supports_super_size_check(&self) -> bool {
+    pub(crate) fn supports_super_size_check(&self) -> bool {
         self.bootloader_protocol_version >= 3
     }
 
     /// Returns whether the device accepts LZ4 frames with the given maximum
     /// block size without decompressing them first, i.e. whether their slices
     /// can be sent with [`send_lz4_partition`](Self::send_lz4_partition).
-    pub fn accepts_lz4_blocks(&self, block_max_size: u64) -> bool {
+    pub(crate) fn accepts_lz4_blocks(&self, block_max_size: u64) -> bool {
         self.lz4_supported && block_max_size == LZ4_PASSTHROUGH_BLOCK_SIZE
     }
 
@@ -564,7 +547,7 @@ impl OdinSession {
     /// sent. This only overlaps reading with the USB transfer if the stream
     /// returns `Pending` while its I/O is in progress; a stream that blocks is
     /// read to completion before the current slice is started.
-    pub async fn send_partition<S, Bytes, E>(
+    pub(crate) async fn send_partition<S, Bytes, E>(
         &mut self,
         pit_entry: &PitEntry,
         slices: S,
@@ -617,7 +600,7 @@ impl OdinSession {
     /// Only valid if [`accepts_lz4_blocks`](Self::accepts_lz4_blocks) holds
     /// for the frame the slices come from. Like [`send_partition`](Self::send_partition),
     /// the next slice is read while the current one is being sent.
-    pub async fn send_lz4_partition<S, E>(
+    pub(crate) async fn send_lz4_partition<S, E>(
         &mut self,
         pit_entry: &PitEntry,
         slices: S,
@@ -726,13 +709,13 @@ impl OdinSession {
 
     /// Sets the total expected session bytes to be flashed, allowing the device
     /// to update its progress indicator.
-    pub async fn set_total_bytes(&mut self, total_bytes: u64) -> Result<(), OdinError> {
+    pub(crate) async fn set_total_bytes(&mut self, total_bytes: u64) -> Result<(), OdinError> {
         let cmd = Command::total_bytes(total_bytes);
         self.request_ok(&cmd, COMMAND_TIMEOUT).await
     }
 
     /// Performs a pre-flight dynamic partition size check on modern LOKE bootloaders.
-    pub async fn check_super_size(&mut self, super_used_size: u32) -> Result<(), OdinError> {
+    pub(crate) async fn check_super_size(&mut self, super_used_size: u32) -> Result<(), OdinError> {
         let cmd = Command::check_super_size(super_used_size);
         self.request_ok(&cmd, COMMAND_TIMEOUT).await
     }
@@ -750,16 +733,31 @@ fn check_slice_size(size: usize) -> Result<(), OdinError> {
 }
 
 /// A CSC / sales code (e.g. `XAA`), which consists of 3 alphanumeric ASCII
-/// characters. Parse one from a string with [`str::parse`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// characters. Parse one from a string with [`str::parse`]; ASCII letters
+/// are normalized to uppercase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SalesCode([u8; 3]);
+
+impl SalesCode {
+    /// Returns the 3-character uppercase ASCII sales code as a string slice.
+    pub const fn as_str(&self) -> &str {
+        match std::str::from_utf8(&self.0) {
+            Ok(s) => s,
+            Err(_) => unreachable!(),
+        }
+    }
+}
 
 impl std::str::FromStr for SalesCode {
     type Err = OdinError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match *s.as_bytes() {
-            [a, b, c] if [a, b, c].iter().all(u8::is_ascii_alphanumeric) => Ok(Self([a, b, c])),
+            [a, b, c] if [a, b, c].iter().all(u8::is_ascii_alphanumeric) => Ok(Self([
+                a.to_ascii_uppercase(),
+                b.to_ascii_uppercase(),
+                c.to_ascii_uppercase(),
+            ])),
             _ => Err(OdinError::InvalidSalesCode(s.to_string())),
         }
     }
@@ -767,8 +765,7 @@ impl std::str::FromStr for SalesCode {
 
 impl std::fmt::Display for SalesCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Only alphanumeric ASCII characters are accepted, so this is valid UTF-8
-        f.write_str(std::str::from_utf8(&self.0).unwrap_or_default())
+        f.write_str(self.as_str())
     }
 }
 
@@ -831,7 +828,7 @@ mod tests {
                 Err(SendPartitionError::Source(_))
             ));
 
-            assert!(session.close().await.is_ok());
+            assert!(session.finish(RebootMode::None).await.is_ok());
         });
     }
 
@@ -871,7 +868,12 @@ mod tests {
     #[test]
     fn test_sales_code_parse() {
         let code: SalesCode = "TUR".parse().unwrap();
+        assert_eq!(code.as_str(), "TUR");
         assert_eq!(code.to_string(), "TUR");
+
+        let lower: SalesCode = "xaa".parse().unwrap();
+        assert_eq!(lower.as_str(), "XAA");
+        assert_eq!(lower.to_string(), "XAA");
 
         for invalid in ["TU", "TUR1", "T-R"] {
             assert!(matches!(
@@ -933,7 +935,7 @@ mod tests {
         futures::executor::block_on(async {
             let backend = MockBackend::new().with_fail_end_session(-1);
             let log = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             let res = session.finish(RebootMode::Normal).await;
             assert!(matches!(res, Err(OdinError::Loke(_))));

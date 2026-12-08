@@ -108,7 +108,7 @@ pub enum OdinError {
 /// [`OdinSession::send_partition`](crate::OdinSession::send_partition) or
 /// [`OdinSession::send_lz4_partition`](crate::OdinSession::send_lz4_partition).
 #[derive(Error, Debug)]
-pub enum SendPartitionError<E> {
+pub(crate) enum SendPartitionError<E> {
     /// The stream failed to produce the next slice.
     #[error("Failed to read the next slice: {0}")]
     Source(#[source] E),

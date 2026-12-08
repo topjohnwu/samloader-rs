@@ -518,15 +518,15 @@ struct FlashPlan<'p> {
 }
 
 impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> PreparedFlash<P, I> {
-    /// Resolves the flash against the device's PIT, then flashes the device
-    /// behind `session`.
+    /// Resolves the flash against the device's PIT, flashes the device, and
+    /// consumes `session` (ending the session and rebooting as configured).
     ///
     /// With a local PIT, the flash is first resolved against it to catch
     /// errors before the PIT is flashed. Nothing is written to the device, not
     /// even the CSC, before the flash has been resolved.
-    pub async fn execute(mut self, session: &mut OdinSession) -> Result<(), FlashError> {
+    pub async fn execute(mut self, mut session: OdinSession) -> Result<(), FlashError> {
         if self.is_empty() {
-            self.prepare_device(session).await?;
+            self.prepare_device(&mut session).await?;
             session.finish(self.options.reboot_mode).await?;
             return Ok(());
         }
@@ -538,7 +538,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         if let Some(pit_bytes) = &local_pit {
             let pit_data = PitData::from_bytes(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
             self.resolve(&pit_data, false).await?;
-            self.prepare_device(session).await?;
+            self.prepare_device(&mut session).await?;
 
             progress::println("Flashing PIT");
             session.send_pit_info(pit_bytes).await?;
@@ -550,7 +550,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         let device_pit = PitData::from_bytes(&pit_buffer).map_err(FlashError::PitUnpackFailed)?;
         let plan = self.resolve(&device_pit, true).await?;
         if local_pit.is_none() {
-            self.prepare_device(session).await?;
+            self.prepare_device(&mut session).await?;
         }
 
         let super_used_size = self.super_used_size(&plan).await;
@@ -768,7 +768,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
     /// as configured.
     async fn flash(
         &mut self,
-        session: &mut OdinSession,
+        mut session: OdinSession,
         plan: FlashPlan<'_>,
         super_used_size: Option<u32>,
     ) -> Result<(), FlashError> {
@@ -810,7 +810,10 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                 size: partition_size,
             });
 
-            if let Err(e) = planned.send(session, &mut self.readers, display_name).await {
+            if let Err(e) = planned
+                .send(&mut session, &mut self.readers, display_name)
+                .await
+            {
                 progress::on_event(FlashEvent::PartitionFail(name));
                 return Err(e);
             }

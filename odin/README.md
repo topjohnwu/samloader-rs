@@ -63,11 +63,11 @@ async fn flash_firmware() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 3. Connect to the device and flash
-    let mut session = OdinConnection::connect(UsbBackendOption::Nusb, true)
+    let session = OdinConnection::connect(UsbBackendOption::Nusb, true)
         .await?
         .begin_session()
         .await?;
-    prepared.execute(&mut session).await?;
+    prepared.execute(session).await?;
 
     Ok(())
 }

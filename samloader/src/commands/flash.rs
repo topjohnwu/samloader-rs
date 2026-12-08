@@ -132,11 +132,11 @@ pub(crate) async fn run(
         }
     }
 
-    let mut session = OdinConnection::connect(usb_backend, args.odin.wait)
+    let session = OdinConnection::connect(usb_backend, args.odin.wait)
         .await?
         .begin_session()
         .await?;
-    if let Err(err) = prepared.execute(&mut session).await {
+    if let Err(err) = prepared.execute(session).await {
         return match err {
             FlashError::PartitionTooSmall(_) => {
                 Err(format!("{err}. Use --skip-size-check to flash anyways.").into())

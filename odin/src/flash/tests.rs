@@ -24,7 +24,7 @@ use crate::usb::{MockBackend, MockEvent};
 
 impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> FlashRequest<P, I> {
     /// Prepares and executes the flash.
-    async fn run(self, session: &mut OdinSession) -> Result<(), FlashError> {
+    async fn run(self, session: OdinSession) -> Result<(), FlashError> {
         self.prepare().await?.execute(session).await
     }
 }
@@ -37,12 +37,12 @@ fn test_flash_partitions_super_size_preflight() {
             if fail_check {
                 backend = backend.with_fail_check_super_size(-1);
             }
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             let mut prepared = FlashRequest::new().prepare().await.unwrap();
             prepared.has_download_list = true;
             prepared
-                .flash(&mut session, FlashPlan::default(), Some(27276104))
+                .flash(session, FlashPlan::default(), Some(27276104))
                 .await
         })
     };
@@ -157,7 +157,7 @@ fn test_execute_skipping_super_skips_super_size_check() {
 
     let run = |skip: &[&str]| {
         futures::executor::block_on(async {
-            let mut session = mock_session(
+            let session = mock_session(
                 MockBackend::with_profile(crate::usb::DeviceProfile::sm_f968b())
                     .with_protocol_version(3)
                     .with_fail_check_super_size(-1),
@@ -166,7 +166,7 @@ fn test_execute_skipping_super_skips_super_size_check() {
             FlashRequest::new()
                 .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
                 .skip(skip)
-                .run(&mut session)
+                .run(session)
                 .await
         })
     };
@@ -184,7 +184,7 @@ fn test_execute_super_size_check_with_ddp_and_non_ddp_super_images() {
     let run = |packages: &[(&str, &[u8])], partitions: &[(&str, &[u8])]| {
         let tar_bytes = build_tar(packages);
         futures::executor::block_on(async {
-            let mut session = mock_session(
+            let session = mock_session(
                 MockBackend::new()
                     .with_protocol_version(3)
                     .with_fail_check_super_size(-1),
@@ -200,7 +200,7 @@ fn test_execute_super_size_check_with_ddp_and_non_ddp_super_images() {
                         Cursor::new(data),
                     )
                 }))
-                .run(&mut session)
+                .run(session)
                 .await
         })
     };
@@ -391,12 +391,12 @@ fn test_execute_truncated_package_fails_before_device() {
     futures::executor::block_on(async {
         let backend = MockBackend::new();
         let events = backend.event_log();
-        let mut session = mock_session(backend).await;
+        let session = mock_session(backend).await;
 
         let res = FlashRequest::new()
             .erase(true)
             .packages([("AP.tar", Cursor::new(truncated))])
-            .run(&mut session)
+            .run(session)
             .await;
 
         assert!(matches!(res, Err(FlashError::ArchiveCorrupted(pkg, _)) if pkg == "AP.tar"));
@@ -418,14 +418,14 @@ fn test_execute_invalid_vbmeta_does_not_flash_pit() {
     futures::executor::block_on(async {
         let backend = MockBackend::new();
         let events = backend.event_log();
-        let mut session = mock_session(backend).await;
+        let session = mock_session(backend).await;
 
         let res = FlashRequest::new()
             .pit(Q7MQ_PIT)
             .erase(true)
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
             .disable_verity(true)
-            .run(&mut session)
+            .run(session)
             .await;
 
         assert!(matches!(res, Err(FlashError::VbmetaRewriteFailed(name, _)) if name == "VBMETA_A"));
@@ -448,7 +448,7 @@ fn test_execute_matches_partition_names_ignoring_case() {
         futures::executor::block_on(async {
             let backend = MockBackend::new();
             let events = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             let image = b"INIT BOOT IMAGE DATA";
             FlashRequest::new()
@@ -458,7 +458,7 @@ fn test_execute_matches_partition_names_ignoring_case() {
                     "init_boot.img",
                     Cursor::new(&image[..]),
                 )])
-                .run(&mut session)
+                .run(session)
                 .await
                 .unwrap();
 
@@ -488,13 +488,13 @@ fn test_execute_vbmeta_payload_flags() {
         futures::executor::block_on(async {
             let backend = MockBackend::with_profile(crate::usb::DeviceProfile::sm_f968b());
             let events = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             FlashRequest::new()
                 .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
                 .disable_verity(disable)
                 .disable_verification(disable)
-                .run(&mut session)
+                .run(session)
                 .await
                 .unwrap();
 
@@ -547,11 +547,11 @@ fn test_execute_decompresses_lz4_the_device_cannot_take() {
         futures::executor::block_on(async {
             let backend = MockBackend::with_profile(profile);
             let events = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             FlashRequest::new()
                 .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
-                .run(&mut session)
+                .run(session)
                 .await
                 .unwrap();
 
@@ -589,10 +589,10 @@ fn test_execute_reports_read_errors_while_sending() {
     let tar_bytes = build_tar(&[("boot.img.lz4", &lz4_image[..lz4_image.len() / 2])]);
 
     let res = futures::executor::block_on(async {
-        let mut session = mock_session(MockBackend::with_profile(DeviceProfile::gt_i9305())).await;
+        let session = mock_session(MockBackend::with_profile(DeviceProfile::gt_i9305())).await;
         FlashRequest::new()
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
-            .run(&mut session)
+            .run(session)
             .await
     });
     assert!(matches!(res, Err(FlashError::FileReadFailed(name, _)) if name == "boot.img.lz4"));
@@ -622,7 +622,7 @@ fn test_execute_with_local_pit_reports_once() {
     COLLECTOR.0.lock().unwrap().clear();
     crate::progress::set_progress(&COLLECTOR);
     let res = futures::executor::block_on(async {
-        let mut session = mock_session(MockBackend::new()).await;
+        let session = mock_session(MockBackend::new()).await;
 
         // The plan is checked against the local PIT and then rebuilt against the
         // flashed PIT, but informational messages must only be printed once
@@ -630,7 +630,7 @@ fn test_execute_with_local_pit_reports_once() {
             .pit(Q7MQ_PIT)
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
             .skip(&["DTBO"])
-            .run(&mut session)
+            .run(session)
             .await
     });
     crate::progress::clear_progress();
@@ -692,11 +692,11 @@ fn test_execute_reports_flash_start() {
     COLLECTOR.0.lock().unwrap().clear();
     crate::progress::set_progress(&COLLECTOR);
     let res = futures::executor::block_on(async {
-        let mut session = mock_session(MockBackend::new()).await;
+        let session = mock_session(MockBackend::new()).await;
         FlashRequest::new()
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
             .skip(&["DTBO"])
-            .run(&mut session)
+            .run(session)
             .await
     });
     crate::progress::clear_progress();
@@ -1053,7 +1053,7 @@ fn test_phase_futures_are_send() {
         .packages([("AP.tar", Cursor::new(&b""[..]))])
         .prepare();
     assert_send(&prepare);
-    let _ = |prepared: PreparedFlash, session: &mut OdinSession| {
+    let _ = |prepared: PreparedFlash, session: OdinSession| {
         assert_send(&prepared.execute(session));
     };
 }
@@ -1067,7 +1067,7 @@ fn test_execute_operation_order() {
         futures::executor::block_on(async {
             let backend = MockBackend::new();
             let events = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             let mut request = FlashRequest::new()
                 .sales_code(Some("XAA"))
@@ -1077,7 +1077,7 @@ fn test_execute_operation_order() {
                 request = request.pit(pit);
             }
             let packages = packages.then(|| ("AP.tar", Cursor::new(tar_bytes.as_slice())));
-            let res = request.packages(packages).run(&mut session).await;
+            let res = request.packages(packages).run(session).await;
             let logged = events.lock().unwrap().clone();
             (res, logged)
         })
@@ -1125,14 +1125,14 @@ fn test_execute_ends_session_before_rebooting() {
         futures::executor::block_on(async {
             let backend = MockBackend::new();
             let events = backend.event_log();
-            let mut session = mock_session(backend).await;
+            let session = mock_session(backend).await;
 
             let packages = packages.then(|| ("AP.tar", Cursor::new(tar_bytes.as_slice())));
             let res = FlashRequest::new()
                 .sales_code(Some("XAA"))
                 .reboot_mode(reboot_mode)
                 .packages(packages)
-                .run(&mut session)
+                .run(session)
                 .await;
             assert!(res.is_ok());
             let logged = events.lock().unwrap().clone();

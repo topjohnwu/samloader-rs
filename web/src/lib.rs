@@ -236,7 +236,7 @@ pub async fn reboot_from_odin(
     let backend = parse_backend(backend_str.as_deref())?;
     let mode = parse_reboot_mode(&reboot_mode);
 
-    let mut session = OdinConnection::connect(backend, wait)
+    let session = OdinConnection::connect(backend, wait)
         .await
         .map_err(to_js_err)?
         .begin_session()
@@ -364,13 +364,13 @@ impl FlashJob {
     /// Connects to a Samsung Download Mode device and executes the flash, consuming the job.
     pub async fn execute(self, backend_str: Option<String>, wait: bool) -> Result<(), JsValue> {
         let backend = parse_backend(backend_str.as_deref())?;
-        let mut session = OdinConnection::connect(backend, wait)
+        let session = OdinConnection::connect(backend, wait)
             .await
             .map_err(to_js_err)?
             .begin_session()
             .await
             .map_err(to_js_err)?;
-        self.prepared.execute(&mut session).await.map_err(to_js_err)
+        self.prepared.execute(session).await.map_err(to_js_err)
     }
 }
 
