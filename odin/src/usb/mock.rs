@@ -294,8 +294,6 @@ pub(crate) struct MockBackend {
     fail_check_super_size: Option<i32>,
     protocol_version: u32,
     #[cfg(test)]
-    product_override: Option<String>,
-    #[cfg(test)]
     event_log: Arc<Mutex<Vec<MockEvent>>>,
     #[cfg(test)]
     received_chunks: Arc<AtomicUsize>,
@@ -342,8 +340,6 @@ impl MockBackend {
             fail_check_super_size: None,
             protocol_version: p_ver,
             #[cfg(test)]
-            product_override: None,
-            #[cfg(test)]
             event_log: Arc::new(Mutex::new(Vec::new())),
             #[cfg(test)]
             received_chunks: Arc::new(AtomicUsize::new(0)),
@@ -365,13 +361,6 @@ impl MockBackend {
     #[cfg(test)]
     pub(crate) fn received_chunks(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.received_chunks)
-    }
-
-    /// Sets an override for the simulated USB product name descriptor.
-    #[cfg(test)]
-    pub(crate) fn with_product_name(mut self, product: &str) -> Self {
-        self.product_override = Some(product.to_string());
-        self
     }
 
     /// Sets the bootloader protocol version reported by the mock device.
@@ -772,10 +761,6 @@ impl UsbTransfer for MockBackend {
     }
 
     fn product_name(&self) -> Option<&str> {
-        #[cfg(test)]
-        if let Some(product) = &self.product_override {
-            return Some(product);
-        }
         self.profile.usb_product_name.as_deref()
     }
 }
@@ -791,7 +776,7 @@ mod tests {
     fn test_sm_f968b_modern_profile_lifecycle() {
         futures::executor::block_on(async {
             let profile = DeviceProfile::sm_f968b();
-            let mut connection = OdinConnection::open(Box::new(MockBackend::with_profile(profile)));
+            let mut connection = OdinConnection::from_transport(MockBackend::with_profile(profile));
 
             // 1. DVIF diagnostics prior to begin_session
             let info = connection.query_device_info().await.unwrap();
@@ -829,7 +814,7 @@ mod tests {
     fn test_gt_i9305_legacy_profile_lifecycle() {
         futures::executor::block_on(async {
             let profile = DeviceProfile::gt_i9305();
-            let mut connection = OdinConnection::open(Box::new(MockBackend::with_profile(profile)));
+            let mut connection = OdinConnection::from_transport(MockBackend::with_profile(profile));
 
             // 1. DVIF is NOT supported on legacy S-Boot -> query_device_info returns DeviceInfoUnavailable
             let err = connection.query_device_info().await.unwrap_err();

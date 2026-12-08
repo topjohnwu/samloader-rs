@@ -19,7 +19,8 @@
 use clap::builder::{PossibleValue, PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 use samloader_fus::OdinComponent;
-use samloader_odin::{PartitionTarget, RebootMode, UsbBackendOption};
+use samloader_odin::usb::UsbBackendOption;
+use samloader_odin::{PartitionTarget, RebootMode};
 
 // On Windows, the default USB backend is set to VCOM rather than libusb/nusb.
 // This is because libusb/nusb requires replacing the standard device driver
@@ -31,15 +32,15 @@ use samloader_odin::{PartitionTarget, RebootMode, UsbBackendOption};
 // modifications, and performs extremely fast.
 cfg_if::cfg_if! {
     if #[cfg(all(target_os = "windows", feature = "serialport"))] {
-        const DEFAULT_BACKEND: &str = UsbBackendOption::Vcom.to_str();
+        const DEFAULT_BACKEND: &str = UsbBackendOption::Vcom.as_str();
     } else {
-        const DEFAULT_BACKEND: &str = UsbBackendOption::ALL[0].to_str();
+        const DEFAULT_BACKEND: &str = UsbBackendOption::ALL[0].as_str();
     }
 }
 
 /// Accepts the names of the USB backends enabled in this build.
 fn usb_backend_parser() -> impl TypedValueParser<Value = UsbBackendOption> {
-    PossibleValuesParser::new(UsbBackendOption::ALL.iter().map(|b| b.to_str()))
+    PossibleValuesParser::new(UsbBackendOption::ALL.iter().map(|b| b.as_str()))
         .map(|name| UsbBackendOption::try_from(name.as_str()).expect("enabled backend"))
 }
 

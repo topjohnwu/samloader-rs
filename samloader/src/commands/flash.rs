@@ -17,9 +17,8 @@
 use crate::cli::FlashArgs;
 use crate::progress;
 use crate::readahead::ReadaheadFile;
-use samloader_odin::{
-    FlashError, FlashRequest, OdinConnection, UsbBackendOption, create_backend, verify_md5_footer,
-};
+use samloader_odin::usb::UsbBackendOption;
+use samloader_odin::{FlashError, FlashRequest, OdinConnection, verify_md5_footer};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -133,8 +132,10 @@ pub(crate) async fn run(
         }
     }
 
-    let transport = create_backend(usb_backend, args.odin.wait).await?;
-    let mut session = OdinConnection::open(transport).begin_session().await?;
+    let mut session = OdinConnection::connect(usb_backend, args.odin.wait)
+        .await?
+        .begin_session()
+        .await?;
     if let Err(err) = prepared.execute(&mut session).await {
         return match err {
             FlashError::PartitionTooSmall(_) => {

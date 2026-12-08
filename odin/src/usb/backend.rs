@@ -52,7 +52,7 @@ macro_rules! with_backend {
 pub(crate) use with_backend;
 
 /// Supported USB backend options.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum UsbBackendOption {
     /// libusb (rusb) backend.
@@ -114,7 +114,7 @@ impl UsbBackendOption {
     ];
 
     /// Returns the string representation of the backend option.
-    pub const fn to_str(self) -> &'static str {
+    pub const fn as_str(self) -> &'static str {
         match self {
             #[cfg(feature = "rusb")]
             UsbBackendOption::Libusb => "libusb",
@@ -130,7 +130,7 @@ impl UsbBackendOption {
 
 impl std::fmt::Display for UsbBackendOption {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.to_str())
+        write!(f, "{}", self.as_str())
     }
 }
 
@@ -142,8 +142,9 @@ mod tests {
     fn test_all_backends_round_trip() {
         assert!(!UsbBackendOption::ALL.is_empty());
         for backend in UsbBackendOption::ALL {
-            let parsed = UsbBackendOption::try_from(backend.to_str()).unwrap();
-            assert_eq!(parsed.to_str(), backend.to_str());
+            let parsed = UsbBackendOption::try_from(backend.as_str()).unwrap();
+            assert_eq!(parsed, *backend);
+            assert_eq!(parsed.as_str(), backend.as_str());
         }
     }
 }

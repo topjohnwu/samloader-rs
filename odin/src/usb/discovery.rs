@@ -20,7 +20,7 @@ use crate::error::TransportError;
 use crate::usb::{UsbBackend, UsbBackendOption, UsbTransfer, with_backend};
 use std::time::Duration;
 
-pub(crate) const VID_SAMSUNG: u16 = 0x04E8;
+const VID_SAMSUNG: u16 = 0x04E8;
 const PID_GALAXY_S: u16 = 0x6601;
 const PID_GALAXY_S2: u16 = 0x685D;
 const PID_DROID_CHARGE: u16 = 0x68C3;
@@ -179,31 +179,51 @@ where
     }
 }
 
-/// Creates and initializes the requested USB/VCOM communication backend interface.
-pub async fn create_backend(
+/// Opens and initializes the requested USB/VCOM backend interface in Download Mode.
+pub(crate) async fn open_download_backend(
     usb_backend: UsbBackendOption,
     wait: bool,
 ) -> Result<Box<dyn UsbTransfer>, TransportError> {
     poll_device(wait, || DeviceMode::Download.open_with(usb_backend)).await
 }
 
-/// Helper function to detect a compatible download-mode device on a given backend.
-pub async fn detect_device(usb_backend: UsbBackendOption, wait: bool) -> bool {
-    poll_device(wait, || DeviceMode::Download.find_with(usb_backend))
-        .await
-        .is_ok()
+/// Checks whether a compatible Samsung device in Download Mode is connected.
+///
+/// Returns `Ok(false)` when no matching device is found (`wait == false`);
+/// backend setup or device access errors are propagated as `Err`.
+pub async fn detect_device(
+    usb_backend: UsbBackendOption,
+    wait: bool,
+) -> Result<bool, TransportError> {
+    match poll_device(wait, || DeviceMode::Download.find_with(usb_backend)).await {
+        Ok(()) => Ok(true),
+        Err(TransportError::DeviceNotFound) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
-/// Helper function to prompt user pairing for a compatible download-mode device on WASM.
+/// Prompts the browser's device or serial port picker for a Samsung device in `mode`.
 #[cfg(target_arch = "wasm32")]
-pub async fn request_device(usb_backend: UsbBackendOption) -> Result<(), TransportError> {
+pub async fn request_device(
+    usb_backend: UsbBackendOption,
+    mode: DeviceMode,
+) -> Result<(), TransportError> {
     match usb_backend {
         #[cfg(feature = "nusb")]
         UsbBackendOption::Nusb => {
-            let selectors: Vec<::nusb::DeviceSelector> = DOWNLOAD_MODE_DEVICES
-                .iter()
-                .map(|&(vid, pid)| ::nusb::DeviceSelector::all().with_vid_pid(vid, pid))
-                .collect();
+            let selectors: Vec<::nusb::DeviceSelector> = match mode {
+                DeviceMode::Download => DOWNLOAD_MODE_DEVICES
+                    .iter()
+                    .map(|&(vid, pid)| ::nusb::DeviceSelector::all().with_vid_pid(vid, pid))
+                    .collect(),
+                // WebUSB matches the class code against both the device class and
+                // its interface classes, so this matches the modem interface.
+                DeviceMode::Normal => vec![
+                    ::nusb::DeviceSelector::all()
+                        .with_vid(VID_SAMSUNG)
+                        .with_class(crate::usb::USB_CLASS_CDC_DATA),
+                ],
+            };
 
             ::nusb::request_device(&selectors)
                 .await
@@ -212,15 +232,24 @@ pub async fn request_device(usb_backend: UsbBackendOption) -> Result<(), Transpo
             Ok(())
         }
         #[cfg(feature = "serialport")]
-        UsbBackendOption::Vcom => {
-            let filters: Vec<_> = DOWNLOAD_MODE_DEVICES
-                .iter()
-                .map(|&(vid, pid)| (vid, Some(pid)))
-                .collect();
-            crate::usb::request_port(&filters).await
-        }
+        UsbBackendOption::Vcom => match mode {
+            DeviceMode::Download => {
+                let filters: Vec<_> = DOWNLOAD_MODE_DEVICES
+                    .iter()
+                    .map(|&(vid, pid)| (vid, Some(pid)))
+                    .collect();
+                crate::usb::request_port(&filters).await
+            }
+            // Web Serial cannot filter by interface class, so this matches any
+            // Samsung serial port. Ports of devices already in Download Mode are
+            // skipped when opening a device in normal mode.
+            DeviceMode::Normal => crate::usb::request_port(&[(VID_SAMSUNG, None)]).await,
+        },
         #[cfg(feature = "mock")]
-        UsbBackendOption::Mock => Ok(()),
+        UsbBackendOption::Mock => {
+            let _ = mode;
+            Ok(())
+        }
     }
 }
 

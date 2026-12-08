@@ -15,7 +15,8 @@
 
 use crate::cli::{DumpPitArgs, OdinArgs, PrintPitArgs};
 use crate::progress;
-use samloader_odin::{OdinConnection, UsbBackendOption, create_backend};
+use samloader_odin::OdinConnection;
+use samloader_odin::usb::UsbBackendOption;
 use samloader_pit::PitData;
 use std::error::Error;
 use std::fs::File;
@@ -84,8 +85,10 @@ async fn with_device_pit(
 ) -> Result<(), Box<dyn Error>> {
     progress::init(verbose);
 
-    let transport = create_backend(usb_backend, odin.wait).await?;
-    let mut session = OdinConnection::open(transport).begin_session().await?;
+    let mut session = OdinConnection::connect(usb_backend, odin.wait)
+        .await?
+        .begin_session()
+        .await?;
 
     println!("Downloading device's PIT file");
     let handled = match session.receive_pit_info().await {

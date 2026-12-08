@@ -14,7 +14,8 @@
 // limitations under the License.
 
 use crate::progress;
-use samloader_odin::{DownloadModeReboot, UsbBackendOption};
+use samloader_odin::DownloadModeReboot;
+use samloader_odin::usb::UsbBackendOption;
 use std::error::Error;
 
 /// Reboots the connected device from normal mode into Download Mode.

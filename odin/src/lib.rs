@@ -29,24 +29,18 @@ mod modem;
 mod progress;
 mod protocol;
 mod session;
-mod usb;
+pub mod usb;
 
 #[cfg(test)]
 mod test_util;
 
 pub use device_info::{DeviceInfo, SessionDeviceInfo};
-pub use error::{FlashError, LokeError, OdinError, SendPartitionError, TransportError};
+pub use error::{FlashError, LokeError, OdinError, SendPartitionError};
 pub use firmware::verify_md5_footer;
 pub use flash::{FlashRequest, PartitionTarget, PreparedFlash};
 pub use modem::{DownloadModeReboot, reboot_download};
 pub use progress::{FlashEvent, FlashProgress, clear_progress, set_progress};
 pub use session::{OdinConnection, OdinSession, RebootMode, SalesCode};
-pub use usb::{DeviceMode, UsbBackendOption, UsbTransfer, create_backend, detect_device};
-
-#[cfg(target_arch = "wasm32")]
-pub use modem::request_reboot_device;
-#[cfg(target_arch = "wasm32")]
-pub use usb::request_device;
 
 // Re-export public dependencies to avoid type mismatch and SemVer issues in public APIs.
 pub use binrw;

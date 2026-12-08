@@ -13,6 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! USB and serial transport abstractions, backend selection, and device discovery.
+
 #[cfg(not(any(real_backend, feature = "mock", test)))]
 compile_error!("At least one USB backend must be enabled!");
 
@@ -33,14 +35,14 @@ mod backend;
 mod discovery;
 mod transport;
 
+pub use crate::error::TransportError;
 pub use backend::UsbBackendOption;
 pub(crate) use backend::with_backend;
 pub use discovery::DeviceMode;
-#[cfg(all(target_arch = "wasm32", any(feature = "nusb", feature = "serialport")))]
-pub(crate) use discovery::VID_SAMSUNG;
+pub use discovery::detect_device;
+pub(crate) use discovery::open_download_backend;
 #[cfg(target_arch = "wasm32")]
 pub use discovery::request_device;
-pub use discovery::{create_backend, detect_device};
 #[cfg(any(feature = "nusb", feature = "rusb"))]
 pub(crate) use transport::USB_CLASS_CDC_DATA;
 pub(crate) use transport::UsbBackend;

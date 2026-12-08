@@ -15,7 +15,8 @@
 
 use crate::cli::DetectArgs;
 use crate::progress;
-use samloader_odin::{DeviceInfo, OdinConnection, UsbBackendOption, create_backend, detect_device};
+use samloader_odin::usb::UsbBackendOption;
+use samloader_odin::{DeviceInfo, OdinConnection};
 use std::error::Error;
 use std::fmt::Write;
 
@@ -58,18 +59,8 @@ pub(crate) async fn run(
     if !json {
         progress::init(false);
     }
-    if !detect_device(usb_backend, wait).await {
-        return Err("Failed to detect compatible download-mode device.".into());
-    }
-
-    let info = if let Ok(transport) = create_backend(usb_backend, false).await {
-        OdinConnection::open(transport)
-            .query_device_info()
-            .await
-            .ok()
-    } else {
-        None
-    };
+    let mut connection = OdinConnection::connect(usb_backend, wait).await?;
+    let info = connection.query_device_info().await.ok();
     if json {
         println!("{}", format_device_info_json(info.as_ref()));
     } else {

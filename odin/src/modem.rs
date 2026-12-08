@@ -18,42 +18,8 @@
 //! a device into Download Mode.
 
 use crate::error::TransportError;
-#[cfg(all(target_arch = "wasm32", any(feature = "nusb", feature = "serialport")))]
-use crate::usb::VID_SAMSUNG;
 use crate::usb::{DeviceMode, UsbBackendOption};
 use std::time::Duration;
-
-/// Helper function to prompt user pairing for a Samsung device in normal mode
-/// on WASM, which is required before calling [`reboot_download`].
-///
-/// Once the device reboots, it re-enumerates with a Download Mode product ID
-/// and must be paired again with [`request_device`](crate::request_device).
-#[cfg(target_arch = "wasm32")]
-pub async fn request_reboot_device(usb_backend: UsbBackendOption) -> Result<(), TransportError> {
-    match usb_backend {
-        #[cfg(feature = "nusb")]
-        UsbBackendOption::Nusb => {
-            // WebUSB matches the class code against both the device class and
-            // its interface classes, so this matches the modem interface.
-            let selectors = [::nusb::DeviceSelector::all()
-                .with_vid(VID_SAMSUNG)
-                .with_class(crate::usb::USB_CLASS_CDC_DATA)];
-
-            ::nusb::request_device(&selectors)
-                .await
-                .map_err(|e| TransportError::DeviceAccess(Box::new(e)))?
-                .ok_or(TransportError::DeviceNotFound)?;
-            Ok(())
-        }
-        // Web Serial cannot filter by interface class, so this matches any
-        // Samsung serial port. Ports of devices already in Download Mode are
-        // skipped when opening a device in normal mode.
-        #[cfg(feature = "serialport")]
-        UsbBackendOption::Vcom => crate::usb::request_port(&[(VID_SAMSUNG, None)]).await,
-        #[cfg(feature = "mock")]
-        UsbBackendOption::Mock => Ok(()),
-    }
-}
 
 /// The outcome of [`reboot_download`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +39,8 @@ pub enum DownloadModeReboot {
 /// skipped. If no such device can be opened but one is already in Download
 /// Mode, this is a no-op that returns [`DownloadModeReboot::AlreadyInDownloadMode`].
 ///
-/// On WASM, the device must first be paired with `request_reboot_device`.
+/// On WASM, the device must first be paired with
+/// `usb::request_device(backend, DeviceMode::Normal)`.
 pub async fn reboot_download(
     usb_backend: UsbBackendOption,
 ) -> Result<DownloadModeReboot, TransportError> {

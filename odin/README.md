@@ -19,12 +19,12 @@ On native targets, USB operations and timers require an active Tokio runtime (fo
 ### Establishing a Session with a Connected Device
 
 ```rust,no_run
-use samloader_odin::{OdinConnection, RebootMode, UsbBackendOption, create_backend};
+use samloader_odin::usb::UsbBackendOption;
+use samloader_odin::{OdinConnection, RebootMode};
 
 async fn dump_pit() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Open a transport to a device in Download Mode, waiting for one to be connected
-    let transport = create_backend(UsbBackendOption::Nusb, true).await?;
-    let connection = OdinConnection::open(transport);
+    // 1. Connect to a device in Download Mode, waiting for one to be connected
+    let connection = OdinConnection::connect(UsbBackendOption::Nusb, true).await?;
 
     // 2. Perform the Loke handshake and initialize an active packet session
     let mut session = connection.begin_session().await?;
@@ -45,8 +45,9 @@ async fn dump_pit() -> Result<(), Box<dyn std::error::Error>> {
 Flashing happens in three phases: configuring a `FlashRequest` performs no I/O, `prepare` reads and validates the inputs without a device, and `execute` flashes the device.
 
 ```rust,no_run
+use samloader_odin::usb::UsbBackendOption;
 use samloader_odin::{
-    FlashRequest, OdinConnection, UsbBackendOption, create_backend, futures::io::AllowStdIo,
+    FlashRequest, OdinConnection, futures::io::AllowStdIo,
 };
 use std::fs::File;
 
@@ -62,8 +63,10 @@ async fn flash_firmware() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 3. Connect to the device and flash
-    let transport = create_backend(UsbBackendOption::Nusb, true).await?;
-    let mut session = OdinConnection::open(transport).begin_session().await?;
+    let mut session = OdinConnection::connect(UsbBackendOption::Nusb, true)
+        .await?
+        .begin_session()
+        .await?;
     prepared.execute(&mut session).await?;
 
     Ok(())
@@ -81,7 +84,7 @@ The `nusb` backend supports `wasm32-unknown-unknown` in browsers with [WebUSB](h
 rustflags = ["--cfg=web_sys_unstable_apis"]
 ```
 
-Browsers only expose USB devices and serial ports the user has granted access to. Before connecting, call `request_device` (or `request_reboot_device` before `reboot_download`) from a user gesture such as a click handler to prompt for permission.
+Browsers only expose USB devices and serial ports the user has granted access to. Before connecting, call `usb::request_device` with `DeviceMode::Download` (or `DeviceMode::Normal` before `reboot_download`) from a user gesture such as a click handler to prompt for permission.
 
 ## License
 

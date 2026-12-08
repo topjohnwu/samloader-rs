@@ -19,7 +19,7 @@ use crate::device_info::{DeviceInfo, SessionDeviceInfo};
 use crate::error::{LokeError, OdinError, SendPartitionError, TransportError};
 use crate::progress::{self, FlashEvent};
 use crate::protocol::{CMD_PIT, Command, DataChunk, Response, STREAMING_CHUNK_ACK};
-use crate::usb::UsbTransfer;
+use crate::usb::{UsbBackendOption, UsbTransfer};
 use futures::StreamExt;
 use futures::stream::Stream;
 use samloader_pit::PitEntry;
@@ -55,9 +55,19 @@ const SESSION_SETUP_DELAY: Duration = Duration::from_secs(3);
 const SESSION_SETUP_DELAY: Duration = Duration::ZERO;
 
 impl OdinConnection {
-    /// Creates an `OdinConnection` over the given transport.
-    pub fn open(usb: Box<dyn UsbTransfer>) -> Self {
-        Self { usb }
+    /// Discovers and connects to a Samsung device in Download Mode using `backend`.
+    ///
+    /// If `wait` is `true`, polls until a compatible device appears.
+    pub async fn connect(backend: UsbBackendOption, wait: bool) -> Result<Self, TransportError> {
+        let usb = crate::usb::open_download_backend(backend, wait).await?;
+        Ok(Self { usb })
+    }
+
+    /// Wraps a custom [`UsbTransfer`] implementation (e.g., for testing).
+    pub fn from_transport(transport: impl UsbTransfer + 'static) -> Self {
+        Self {
+            usb: Box::new(transport),
+        }
     }
 
     /// Sends a raw string message over the transport connection.
@@ -277,6 +287,18 @@ impl OdinSession {
         self.connection
     }
 
+    /// Whether each Odin request packet must be followed by an empty packet (ZLP).
+    ///
+    /// Following official `odin4` behavior, empty packets are skipped on
+    /// Qualcomm and modern bootloaders, but are sent on older Exynos
+    /// bootloaders that advertise the `"Gadget Serial"` USB product string.
+    fn empty_packet_after_request(&self) -> bool {
+        self.connection
+            .usb
+            .product_name()
+            .is_some_and(|name| name.starts_with("Gadget Serial"))
+    }
+
     async fn send_command(&mut self, cmd: &Command, timeout: Duration) -> Result<(), OdinError> {
         progress::println_verbose(|| format!("Sending command: {:#04X?}", cmd));
         let cmd_bytes = cmd.pack();
@@ -285,7 +307,7 @@ impl OdinSession {
             .send(&cmd_bytes, timeout)
             .await
             .map_err(OdinError::SendCommandFailed)?;
-        if self.connection.usb.empty_packet_after_request() {
+        if self.empty_packet_after_request() {
             // The command itself was sent, so a failed empty packet is not an error
             let _ = self.connection.usb.send(&[], EMPTY_PACKET_TIMEOUT).await;
         }
@@ -961,17 +983,16 @@ mod tests {
     fn test_empty_packets_after_control_requests() {
         // Returns the lengths of the packets sent for a control request, a data
         // chunk, and a reboot request
-        let sent_lengths = |product: &str| {
+        let sent_lengths = |product: Option<&str>| {
             futures::executor::block_on(async {
                 let spy_inner =
                     std::sync::Arc::new(std::sync::Mutex::new(SpyTransferInner::default()));
-                let spy = Box::new(SpyTransfer {
-                    inner: spy_inner.clone(),
-                    product: Some(product.to_string()),
-                });
 
                 let mut session = OdinSession {
-                    connection: OdinConnection::open(spy),
+                    connection: OdinConnection::from_transport(SpyTransfer {
+                        inner: spy_inner.clone(),
+                        product: product.map(str::to_string),
+                    }),
                     packet_size: 0x20000,
                     slice_timeout: COMMAND_TIMEOUT,
                     lz4_supported: false,
@@ -1002,15 +1023,16 @@ mod tests {
 
         // Gadget Serial: requests are followed by an empty packet (ZLP), but data
         // chunks are not. The trailing ZLP after reboot is required on the S10.
-        assert_eq!(
-            sent_lengths("Gadget Serial"),
-            [vec![1024, 0], vec![1024], vec![1024, 0]]
-        );
-        // Other bootloaders never get empty packets
-        assert_eq!(
-            sent_lengths("MSM8996"),
-            [vec![1024], vec![1024], vec![1024]]
-        );
+        for product in [Some("Gadget Serial"), Some("Gadget Serial v2")] {
+            assert_eq!(
+                sent_lengths(product),
+                [vec![1024, 0], vec![1024], vec![1024, 0]]
+            );
+        }
+        // Other bootloaders and unnamed transports never get empty packets
+        for product in [Some("MSM8996"), None] {
+            assert_eq!(sent_lengths(product), [vec![1024], vec![1024], vec![1024]]);
+        }
     }
 
     #[test]
@@ -1029,12 +1051,10 @@ mod tests {
                 inner.read_queue.push_back(response_bytes); // actual 8-byte response
             }
 
-            let spy = Box::new(SpyTransfer {
+            let conn = OdinConnection::from_transport(SpyTransfer {
                 inner: spy_inner,
                 product: None,
             });
-
-            let conn = OdinConnection::open(spy);
             let mut session = OdinSession {
                 connection: conn,
                 packet_size: 0x20000,
@@ -1073,10 +1093,10 @@ mod tests {
                 }
             }
 
-            let conn = OdinConnection::open(Box::new(SpyTransfer {
+            let conn = OdinConnection::from_transport(SpyTransfer {
                 inner: spy_inner.clone(),
                 product: None,
-            }));
+            });
             let result = conn.begin_session().await;
 
             let inner = spy_inner.lock().unwrap();

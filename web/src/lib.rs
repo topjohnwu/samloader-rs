@@ -35,10 +35,10 @@ macro_rules! js_obj {
 pub(crate) use js_obj;
 
 use futures::io::AsyncReadExt;
+use samloader_odin::usb::{DeviceMode, UsbBackendOption, request_device};
 use samloader_odin::{
-    DeviceMode, DownloadModeReboot, FlashRequest, OdinConnection, PartitionTarget, PreparedFlash,
-    RebootMode, UsbBackendOption, create_backend, reboot_download, request_device,
-    request_reboot_device, verify_md5_footer,
+    DownloadModeReboot, FlashRequest, OdinConnection, PartitionTarget, PreparedFlash, RebootMode,
+    reboot_download, verify_md5_footer,
 };
 use samloader_pit::PitData;
 use wasm_bindgen::prelude::*;
@@ -140,7 +140,7 @@ fn backend_label(backend: UsbBackendOption) -> &'static str {
         UsbBackendOption::Vcom => "WebSerial (vcom)",
         #[cfg(feature = "mock")]
         UsbBackendOption::Mock => "Mock Device (Debug)",
-        other => other.to_str(),
+        other => other.as_str(),
     }
 }
 
@@ -150,7 +150,7 @@ pub fn get_backend_options() -> Result<js_sys::Array, JsValue> {
     let options = js_sys::Array::new();
     for &backend in UsbBackendOption::ALL {
         let obj = js_sys::Object::new();
-        js_sys::Reflect::set(&obj, &"id".into(), &backend.to_str().into())?;
+        js_sys::Reflect::set(&obj, &"id".into(), &backend.as_str().into())?;
         js_sys::Reflect::set(&obj, &"label".into(), &backend_label(backend).into())?;
         options.push(&obj);
     }
@@ -161,14 +161,18 @@ pub fn get_backend_options() -> Result<js_sys::Array, JsValue> {
 #[wasm_bindgen]
 pub async fn pair_download_device(backend_str: Option<String>) -> Result<(), JsValue> {
     let backend = parse_backend(backend_str.as_deref())?;
-    request_device(backend).await.map_err(to_js_err)
+    request_device(backend, DeviceMode::Download)
+        .await
+        .map_err(to_js_err)
 }
 
 /// Prompts the browser's device picker for any Samsung device in normal mode (for AT reboot).
 #[wasm_bindgen]
 pub async fn pair_samsung_device(backend_str: Option<String>) -> Result<(), JsValue> {
     let backend = parse_backend(backend_str.as_deref())?;
-    request_reboot_device(backend).await.map_err(to_js_err)
+    request_device(backend, DeviceMode::Normal)
+        .await
+        .map_err(to_js_err)
 }
 
 /// Detects a Download Mode device and queries DVIF device info.
@@ -181,8 +185,9 @@ pub async fn detect_download_device(
     wait: bool,
 ) -> Result<JsValue, JsValue> {
     let backend = parse_backend(backend_str.as_deref())?;
-    let transport = create_backend(backend, wait).await.map_err(to_js_err)?;
-    let mut connection = OdinConnection::open(transport);
+    let mut connection = OdinConnection::connect(backend, wait)
+        .await
+        .map_err(to_js_err)?;
 
     let info = connection.query_device_info().await.ok();
     let fields = js_sys::Array::new();
@@ -231,8 +236,9 @@ pub async fn reboot_from_odin(
     let backend = parse_backend(backend_str.as_deref())?;
     let mode = parse_reboot_mode(&reboot_mode);
 
-    let transport = create_backend(backend, wait).await.map_err(to_js_err)?;
-    let mut session = OdinConnection::open(transport)
+    let mut session = OdinConnection::connect(backend, wait)
+        .await
+        .map_err(to_js_err)?
         .begin_session()
         .await
         .map_err(to_js_err)?;
@@ -251,8 +257,9 @@ pub async fn print_pit(
     let backend = parse_backend(backend_str.as_deref())?;
     let mode = parse_reboot_mode(&reboot_mode);
 
-    let transport = create_backend(backend, wait).await.map_err(to_js_err)?;
-    let mut session = OdinConnection::open(transport)
+    let mut session = OdinConnection::connect(backend, wait)
+        .await
+        .map_err(to_js_err)?
         .begin_session()
         .await
         .map_err(to_js_err)?;
@@ -357,8 +364,9 @@ impl FlashJob {
     /// Connects to a Samsung Download Mode device and executes the flash, consuming the job.
     pub async fn execute(self, backend_str: Option<String>, wait: bool) -> Result<(), JsValue> {
         let backend = parse_backend(backend_str.as_deref())?;
-        let transport = create_backend(backend, wait).await.map_err(to_js_err)?;
-        let mut session = OdinConnection::open(transport)
+        let mut session = OdinConnection::connect(backend, wait)
+            .await
+            .map_err(to_js_err)?
             .begin_session()
             .await
             .map_err(to_js_err)?;

@@ -39,8 +39,8 @@ fn has_device_access_error(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = current {
         if matches!(
-            e.downcast_ref::<samloader_odin::TransportError>(),
-            Some(samloader_odin::TransportError::DeviceAccess(_))
+            e.downcast_ref::<samloader_odin::usb::TransportError>(),
+            Some(samloader_odin::usb::TransportError::DeviceAccess(_))
         ) {
             return true;
         }
@@ -102,7 +102,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use samloader_odin::{FlashError, OdinError, TransportError};
+    use samloader_odin::usb::TransportError;
+    use samloader_odin::{FlashError, OdinError};
     use std::error::Error;
     use std::io::{Error as IoError, ErrorKind};
 

@@ -51,7 +51,7 @@ pub(crate) fn find_entry<'p>(pit_data: &'p PitData, name: &str) -> &'p PitEntry 
 
 /// Begins a session on a mock device.
 pub(crate) async fn mock_session(backend: MockBackend) -> OdinSession {
-    OdinConnection::open(Box::new(backend))
+    OdinConnection::from_transport(backend)
         .begin_session()
         .await
         .unwrap()
