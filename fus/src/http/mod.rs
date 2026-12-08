@@ -18,12 +18,12 @@
 mod reqwest;
 
 use crate::compat::{MaybeSend, MaybeSync};
-use crate::error::HttpError;
 use futures::io::AsyncRead;
 use std::future::Future;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use self::reqwest::{ReqwestClient, ReqwestResponse};
+pub use crate::error::HttpError;
 
 #[cfg(test)]
 pub(crate) use self::mock::{MockClient, MockResponse};
@@ -38,6 +38,8 @@ pub enum HttpMethod {
 }
 
 /// Outgoing HTTP request executed by an [`HttpClient`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct HttpRequest<'a> {
     /// HTTP method (`GET` or `POST`).
     pub method: HttpMethod,
@@ -72,20 +74,20 @@ pub trait HttpResponse: Sized + MaybeSend {
 
     /// Consumes the response body as an asynchronous byte stream.
     fn into_reader(self) -> impl AsyncRead + MaybeSend + Unpin;
+}
 
-    /// Returns `Ok(self)` if the status code is in `200..300`, or `Err(HttpError::Status(_))`.
-    fn ensure_success(self) -> Result<Self, HttpError> {
-        let status = self.status();
-        if (200..300).contains(&status) {
-            Ok(self)
-        } else {
-            Err(HttpError::Status(status))
-        }
+/// Returns `Ok(resp)` if the status code is in `200..300`, or `Err(HttpError::Status(_))`.
+pub(crate) fn ensure_success<R: HttpResponse>(resp: R) -> Result<R, HttpError> {
+    let status = resp.status();
+    if (200..300).contains(&status) {
+        Ok(resp)
+    } else {
+        Err(HttpError::Status(status))
     }
 }
 
 /// Asynchronous HTTP transport backend for [`crate::FusClient`].
-pub trait HttpClient: Sized + MaybeSend + MaybeSync {
+pub trait HttpClient: MaybeSend + MaybeSync {
     /// Response type yielded by [`HttpClient::send`].
     type Response: HttpResponse;
 

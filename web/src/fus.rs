@@ -43,13 +43,6 @@ const MIN_CONCURRENCY: usize = 1;
 const MAX_CONCURRENCY: usize = 6;
 const CANCELLED_ERR: &str = "Download cancelled";
 
-fn component_to_js(name: &str) -> JsValue {
-    match OdinComponent::from_entry_name(name) {
-        Some(c) => JsValue::from_str(c.key()),
-        None => JsValue::NULL,
-    }
-}
-
 fn format_hex_16(bytes: &[u8; 16]) -> String {
     let mut out = String::with_capacity(32);
     for b in bytes {
@@ -573,15 +566,15 @@ async fn transfer_file<S: Resumable>(
     }
 }
 
-fn select_entries_by_name<'a>(
-    entries: &'a [ZipEntry],
+fn select_entries_by_name<'a, S: DataSource>(
+    archive: &'a ZipArchive<S>,
     requested: Option<&[String]>,
 ) -> Result<Vec<&'a ZipEntry>, String> {
     let Some(names) = requested else {
-        if entries.is_empty() {
+        if archive.entries().is_empty() {
             return Err("Firmware archive contains no downloadable files".to_string());
         }
-        return Ok(entries.iter().collect());
+        return Ok(archive.entries().iter().collect());
     };
 
     if names.is_empty() {
@@ -591,10 +584,8 @@ fn select_entries_by_name<'a>(
     let mut selected: Vec<&ZipEntry> = Vec::with_capacity(names.len());
     for raw_name in names {
         let name = raw_name.trim();
-        let entry = entries
-            .iter()
-            .find(|e| e.name() == name)
-            .or_else(|| entries.iter().find(|e| e.name().eq_ignore_ascii_case(name)))
+        let entry = archive
+            .entry(name)
             .ok_or_else(|| format!("Archive entry '{name}' not found in firmware package"))?;
 
         if !selected
@@ -690,7 +681,7 @@ pub async fn fus_inspect_firmware(
     for entry in archive.entries() {
         entries.push(&js_obj! {
             "name" => entry.name(),
-            "component" => component_to_js(entry.name()),
+            "component" => entry.component().map_or(JsValue::NULL, |c| JsValue::from_str(c.key())),
             "compressedSize" => entry.compressed_size() as f64,
             "uncompressedSize" => entry.uncompressed_size() as f64,
         });
@@ -789,7 +780,7 @@ pub async fn fus_download(
                 .with_observer(Arc::clone(&progress));
             let archive = run_cancellable(&cancel, ZipArchive::open(parallel)).await?;
 
-            let selected = select_entries_by_name(archive.entries(), parsed.entry_names.as_deref())
+            let selected = select_entries_by_name(&archive, parsed.entry_names.as_deref())
                 .map_err(|e| JsValue::from_str(&e))?;
 
             let file_count = selected.len();
@@ -842,7 +833,7 @@ pub async fn fus_download(
                 }
                 let file_index = idx + 1;
                 let entry_name = entry.name();
-                let component = OdinComponent::from_entry_name(entry_name).map(OdinComponent::key);
+                let component = entry.component().map(OdinComponent::key);
 
                 if let Some(stream) = maybe_stream {
                     let written = transfer_file(&stream, entry_name, file_index, &ctx).await?;

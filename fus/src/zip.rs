@@ -17,6 +17,7 @@
 use crate::data::DataSource;
 use crate::decoder::{ZipCheckpoint, ZipEntryReader};
 use crate::error::{Error, Result};
+use crate::odin::OdinComponent;
 use crate::resumable::{Checkpoint, Resumable, ResumableAsyncRead, sealed::ResumableInternal};
 use rawzip::{CompressionMethod, ReaderAt, ZipArchiveEntryWayfinder, ZipLocator};
 use std::io;
@@ -61,6 +62,11 @@ impl ZipEntry {
     /// Uncompressed payload size in bytes.
     pub fn uncompressed_size(&self) -> u64 {
         self.wayfinder.uncompressed_size_hint()
+    }
+
+    /// Classifies this entry as a recognized Samsung Odin firmware component, if any.
+    pub fn component(&self) -> Option<OdinComponent> {
+        OdinComponent::from_entry_name(&self.name)
     }
 }
 
@@ -161,6 +167,13 @@ impl<S: DataSource> ZipArchive<S> {
     /// Lists all file entries in Central Directory order (directory entries ending in `/` are skipped).
     pub fn entries(&self) -> &[ZipEntry] {
         &self.entries
+    }
+
+    /// Finds an entry by file name (case-insensitive ASCII match).
+    pub fn entry(&self, name: &str) -> Option<&ZipEntry> {
+        self.entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
     }
 
     /// Reads the 30-byte Local File Header for `entry` to resolve its exact payload offset
@@ -440,6 +453,17 @@ mod tests {
             assert_eq!(archive.entries().len(), 2);
             assert_eq!(archive.entries()[0].name(), "BL_test.tar.md5");
             assert_eq!(archive.entries()[1].name(), "AP_test.tar.md5");
+            assert_eq!(archive.entries()[0].component(), Some(OdinComponent::Bl));
+            assert_eq!(archive.entries()[1].component(), Some(OdinComponent::Ap));
+            assert_eq!(
+                archive.entry("BL_test.tar.md5").map(ZipEntry::name),
+                Some("BL_test.tar.md5")
+            );
+            assert_eq!(
+                archive.entry("ap_test.tar.md5").map(ZipEntry::name),
+                Some("AP_test.tar.md5")
+            );
+            assert!(archive.entry("CP_missing.tar.md5").is_none());
 
             let bl_stream = archive.open_entry(&archive.entries()[0]).await.unwrap();
             let ap_stream = archive.open_entry(&archive.entries()[1]).await.unwrap();

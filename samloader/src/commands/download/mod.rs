@@ -19,9 +19,10 @@ use crate::cli::DownloadArgs;
 use part::{PartFile, PartObserver, part_path_for};
 use progress::{CliObserver, FileLabel, TransferProgress};
 use samloader_fus::futures::future::try_join_all;
+use samloader_fus::http::ReqwestClient;
 use samloader_fus::{
-    BinaryInform, DownloadSession, FusClient, OdinComponent, ParallelDataSource, ReqwestClient,
-    Resumable, TransferStart, ZipArchive, ZipEntry,
+    BinaryInform, DownloadSession, FusClient, OdinComponent, ParallelDataSource, Resumable,
+    TransferStart, ZipArchive, ZipEntry,
 };
 use std::error::Error;
 use std::io;
@@ -87,20 +88,12 @@ fn select_entries<'a>(
             continue;
         }
         let before = list.len();
-        list.extend(
-            entries
-                .iter()
-                .filter(|e| OdinComponent::from_entry_name(e.name()) == Some(component)),
-        );
+        list.extend(entries.iter().filter(|e| e.component() == Some(component)));
         if list.len() == before {
             let avail: Vec<_> = OdinComponent::ALL
                 .iter()
                 .copied()
-                .filter(|&c| {
-                    entries
-                        .iter()
-                        .any(|e| OdinComponent::from_entry_name(e.name()) == Some(c))
-                })
+                .filter(|&c| entries.iter().any(|e| e.component() == Some(c)))
                 .map(OdinComponent::key)
                 .collect();
             let avail_list = if avail.is_empty() {

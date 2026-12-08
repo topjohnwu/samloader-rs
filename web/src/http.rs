@@ -18,7 +18,7 @@ use futures::future::{Either, select};
 use futures::io::{AsyncRead, AsyncReadExt, Cursor};
 use futures::stream::{TryStreamExt, try_unfold};
 use futures_timer::Delay;
-use samloader_fus::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
+use samloader_fus::http::{HttpClient, HttpError, HttpMethod, HttpRequest, HttpResponse};
 use std::io;
 use std::pin::Pin;
 use std::time::Duration;

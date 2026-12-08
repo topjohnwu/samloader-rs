@@ -20,7 +20,7 @@ use crate::decrypt::{AlignedRange, DecryptReader, decryptor, unpadded_block_len}
 use crate::error::{Error, HttpError, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::ReqwestClient;
-use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
+use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ensure_success};
 use crate::{auth, xml};
 use aes::cipher::BlockModeDecrypt;
 use aes::cipher::inout::InOutBuf;
@@ -70,7 +70,7 @@ async fn fetch_version_xml(
         _ => {}
     }
 
-    let version_xml = resp.ensure_success()?.into_text().await?;
+    let version_xml = ensure_success(resp)?.into_text().await?;
     xml::parse_version_xml(&version_xml)
 }
 
@@ -88,17 +88,15 @@ async fn fetch_smart_history(
         ("User-Agent", FUS_USER_AGENT),
     ];
 
-    let xml = client
+    let resp = client
         .send(HttpRequest {
             method: HttpMethod::Post,
             url: &format!("{FUS_HOST}/SmartHistory.do"),
             headers: &headers,
             body: Some(req_xml.as_bytes()),
         })
-        .await?
-        .ensure_success()?
-        .into_text()
         .await?;
+    let xml = ensure_success(resp)?.into_text().await?;
 
     xml::parse_history_xml(&xml)
 }
@@ -214,16 +212,16 @@ impl<C: HttpClient> FusClient<C> {
             ("User-Agent", FUS_USER_AGENT),
         ];
 
-        let resp = self
-            .client
-            .send(HttpRequest {
-                method: HttpMethod::Post,
-                url: &url,
-                headers: &headers,
-                body: Some(data.as_bytes()),
-            })
-            .await?
-            .ensure_success()?;
+        let resp = ensure_success(
+            self.client
+                .send(HttpRequest {
+                    method: HttpMethod::Post,
+                    url: &url,
+                    headers: &headers,
+                    body: Some(data.as_bytes()),
+                })
+                .await?,
+        )?;
 
         if let Some(nonce) = resp.header("nonce").filter(|n| !n.is_empty()) {
             let mut state = self.auth_state.lock().unwrap();
@@ -366,7 +364,7 @@ impl<C: HttpClient> DownloadSession<C> {
             return Err(HttpError::Status(resp.status()));
         }
 
-        resp.ensure_success()
+        ensure_success(resp)
     }
 
     /// Re-establish the session after the auth token expired (HTTP 401),
@@ -394,6 +392,18 @@ impl<C: HttpClient> DownloadSession<C> {
     }
 }
 
+fn http_error_to_io(err: HttpError) -> io::Error {
+    let kind = match &err {
+        HttpError::Status(404) => io::ErrorKind::NotFound,
+        HttpError::Status(403) => io::ErrorKind::PermissionDenied,
+        HttpError::Status(400 | 416) => io::ErrorKind::InvalidInput,
+        HttpError::Status(401 | 408 | 429 | 500..=599) => io::ErrorKind::Other,
+        HttpError::Status(_) => io::ErrorKind::InvalidData,
+        HttpError::Backend(_) => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err)
+}
+
 impl<C: HttpClient> DataSource for DownloadSession<C> {
     fn size(&self) -> u64 {
         self.decrypted_size
@@ -418,9 +428,9 @@ impl<C: HttpClient> DataSource for DownloadSession<C> {
                 self.reauthenticate(gen_used).await;
                 self.fetch_range_once(aligned.http_start, aligned.http_end)
                     .await
-                    .map_err(io::Error::other)?
+                    .map_err(http_error_to_io)?
             }
-            other => other.map_err(io::Error::other)?,
+            other => other.map_err(http_error_to_io)?,
         };
 
         Ok(DecryptReader::new(
@@ -819,24 +829,44 @@ mod tests {
                 Err(Error::Http(HttpError::Status(200)))
             ));
 
-            // Error mapping via io::Error::other (probe succeeds with 206, subsequent fetch returns 503)
-            let probed = Arc::new(AtomicBool::new(false));
-            let tail_block = ciphertext[64..80].to_vec();
-            let err_session = session_from_mock(
-                MockClient::from_handler(move |_| {
-                    if !probed.swap(true, Ordering::Relaxed) {
-                        let b = tail_block.clone();
-                        Box::pin(async move { Ok(MockResponse::partial_bytes(b)) })
-                    } else {
-                        Box::pin(async { Err(HttpError::Status(503)) })
-                    }
-                }),
-                session.info.clone(),
-            )
-            .await
-            .unwrap();
-            let err = err_session.fetch().await.err().unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::Other);
+            // HTTP status mapping to io::ErrorKind while preserving inner HttpError
+            for (status, expected_kind, non_zero_range) in [
+                (404, io::ErrorKind::NotFound, false),
+                (403, io::ErrorKind::PermissionDenied, false),
+                (400, io::ErrorKind::InvalidInput, false),
+                (416, io::ErrorKind::InvalidInput, false),
+                (200, io::ErrorKind::InvalidData, true),
+                (503, io::ErrorKind::Other, false),
+            ] {
+                let probed = Arc::new(AtomicBool::new(false));
+                let tail_block = ciphertext[64..80].to_vec();
+                let err_session = session_from_mock(
+                    MockClient::from_handler(move |_| {
+                        if !probed.swap(true, Ordering::Relaxed) {
+                            let b = tail_block.clone();
+                            Box::pin(async move { Ok(MockResponse::partial_bytes(b)) })
+                        } else {
+                            Box::pin(
+                                async move { Ok(MockResponse::with_status(status, Vec::new())) },
+                            )
+                        }
+                    }),
+                    session.info.clone(),
+                )
+                .await
+                .unwrap();
+                let err = if non_zero_range {
+                    err_session.fetch_range(16..32).await.err().unwrap()
+                } else {
+                    err_session.fetch().await.err().unwrap()
+                };
+                assert_eq!(err.kind(), expected_kind, "status={status}");
+                let inner = err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<HttpError>())
+                    .expect("HttpError preserved");
+                assert!(matches!(inner, HttpError::Status(s) if *s == status));
+            }
         });
     }
 

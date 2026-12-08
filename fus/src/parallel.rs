@@ -18,7 +18,6 @@
 
 use crate::compat::{MaybeSend, MaybeSync, WorkerSet, sleep};
 use crate::data::{DataSource, resolve_range_bounds};
-use crate::error::HttpError;
 use futures::future::poll_fn;
 use futures::io::{AsyncRead, AsyncReadExt};
 use std::collections::{BTreeMap, VecDeque};
@@ -70,13 +69,6 @@ fn retry_backoff(attempt: u32) -> Duration {
 }
 
 fn is_retryable_error(err: &io::Error) -> bool {
-    if let Some(HttpError::Status(status)) = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<HttpError>())
-    {
-        return matches!(*status, 401 | 408 | 429 | 500..=599);
-    }
-
     !matches!(
         err.kind(),
         io::ErrorKind::InvalidInput
@@ -137,6 +129,11 @@ impl<O: TransferObserver + ?Sized> TransferObserver for Arc<O> {
 }
 
 /// Parallel sliding-window wrapper around any [`DataSource`].
+///
+/// Retries transient read and open failures (such as `Other`, `TimedOut`,
+/// `ConnectionReset`, and `UnexpectedEof`) with exponential backoff, while
+/// failing fast on permanent `io::ErrorKind` errors (`InvalidInput`,
+/// `InvalidData`, `PermissionDenied`, `Unsupported`, and `NotFound`).
 pub struct ParallelDataSource<S: DataSource> {
     inner: Arc<S>,
     concurrency: usize,
@@ -155,6 +152,10 @@ impl<S: DataSource> Clone for ParallelDataSource<S> {
 
 impl<S: DataSource> ParallelDataSource<S> {
     /// Wraps `source` with `concurrency` parallel workers (clamped `>= 1`).
+    ///
+    /// Passing `concurrency = 1` provides single-connection retries without
+    /// spawning multiple connections; small [`read_at`](DataSource::read_at)
+    /// requests (`<= 2 MiB`) also execute inline without spawning worker tasks.
     pub fn new(source: S, concurrency: usize) -> Self {
         Self {
             inner: Arc::new(source),
@@ -1254,7 +1255,7 @@ mod tests {
         InitialFails(usize),
         StuckAtOffset(usize),
         AlwaysFail,
-        Fatal404,
+        FatalNotFound,
     }
 
     struct ChaosSource {
@@ -1309,8 +1310,8 @@ mod tests {
                 ChaosMode::AlwaysFail => {
                     return Err(io::Error::other("persistent 503"));
                 }
-                ChaosMode::Fatal404 => {
-                    return Err(io::Error::other(HttpError::Status(404)));
+                ChaosMode::FatalNotFound => {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "not found"));
                 }
             }
 
@@ -1628,9 +1629,9 @@ mod tests {
 
     #[test]
     fn test_non_retryable_error_fails_fast_and_retry_queue_orders_hol() {
-        // 1. Deterministic 404 fails immediately without retrying or warning
+        // 1. Deterministic NotFound fails immediately without retrying or warning
         let payload = vec![0xAB; 2 * BLOCK_SIZE];
-        let src = ChaosSource::exact(payload, ChaosMode::Fatal404);
+        let src = ChaosSource::exact(payload, ChaosMode::FatalNotFound);
         let reqs = Arc::clone(&src.requests);
         let obs = Arc::new(RecordingObserver::new());
         let parallel = ParallelDataSource::new(src, 2).with_observer(Arc::clone(&obs));
@@ -1644,11 +1645,7 @@ mod tests {
                 .read_to_end(&mut out)
                 .await
                 .unwrap_err();
-            let status = err
-                .get_ref()
-                .and_then(|e| e.downcast_ref::<HttpError>())
-                .expect("HttpError preserved");
-            assert!(matches!(status, HttpError::Status(404)));
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
             assert_eq!(obs.warnings.load(Ordering::Relaxed), 0);
             assert!(reqs.lock().unwrap().len() <= 2);
         });

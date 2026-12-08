@@ -26,7 +26,7 @@ mod decoder;
 mod decrypt;
 mod error;
 mod fusclient;
-mod http;
+pub mod http;
 mod odin;
 mod parallel;
 mod resumable;
@@ -43,11 +43,8 @@ pub use resumable::Resumable;
 pub use transfer::{PartSink, TransferConfig, TransferError, TransferStart, transfer_resumable};
 
 // Domain implementers
-pub use error::{Error, HttpError, Result};
+pub use error::{Error, Result};
 pub use fusclient::{DownloadSession, FusClient};
-pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
-#[cfg(not(target_arch = "wasm32"))]
-pub use http::{ReqwestClient, ReqwestResponse};
 pub use odin::OdinComponent;
 pub use xml::{BinaryInform, VersionInfo};
 pub use zip::{ZipArchive, ZipEntry, ZipEntryStream};

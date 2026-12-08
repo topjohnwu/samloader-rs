@@ -23,9 +23,11 @@ use std::io;
 use std::time::Duration;
 
 /// Native [`HttpClient`] implementation backed by `reqwest`.
+#[derive(Debug)]
 pub struct ReqwestClient(reqwest::Client);
 
 /// Response returned by [`ReqwestClient`].
+#[derive(Debug)]
 pub struct ReqwestResponse(reqwest::Response);
 
 impl HttpResponse for ReqwestResponse {
