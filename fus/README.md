@@ -19,18 +19,18 @@ Callers must run on an active Tokio runtime (required by `reqwest` for async I/O
 
 ```rust,no_run
 use samloader_fus::{
-    DataSource, FusClient, ReqwestClient, fetch_history,
+    DataSource, FusClient,
     futures::io::{AllowStdIo, copy},
 };
 use std::fs::File;
 
 async fn download_firmware() -> Result<(), Box<dyn std::error::Error>> {
-    // 1. Fetch version info
-    let version_info = fetch_history(&ReqwestClient::new()?, "SM-S931U1", "XAA").await?;
+    // 1. Create a FusClient (no network I/O until needed) and fetch version info
+    let client = FusClient::new()?;
+    let version_info = client.fetch_history("SM-S931U1", "XAA").await?;
     println!("Latest firmware version: {}", version_info.latest);
 
-    // 2. Initialize the FUS Client and download session
-    let client = FusClient::new().await?;
+    // 2. Query binary metadata and initialize a download session
     let info = client
         .fetch_binary_info("SM-S931U1", "XAA", &version_info.latest)
         .await?;

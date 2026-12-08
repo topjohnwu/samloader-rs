@@ -44,7 +44,7 @@ pub use transfer::{PartSink, TransferConfig, TransferError, TransferStart, trans
 
 // Domain implementers
 pub use error::{Error, HttpError, Result};
-pub use fusclient::{DownloadSession, FusClient, fetch_history};
+pub use fusclient::{DownloadSession, FusClient};
 pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
 #[cfg(not(target_arch = "wasm32"))]
 pub use http::{ReqwestClient, ReqwestResponse};

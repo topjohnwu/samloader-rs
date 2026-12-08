@@ -345,8 +345,7 @@ struct OpenedPartDir {
 async fn dir_is_complete(
     dir: &FileSystemDirectoryHandle,
     filename: &str,
-    min_size: u64,
-    max_size: u64,
+    size_bounds: std::ops::RangeInclusive<u64>,
     uses_part_file: bool,
 ) -> Result<Option<u64>, String> {
     validate_filename(filename)?;
@@ -359,7 +358,7 @@ async fn dir_is_complete(
         return Ok(None);
     };
     let size = file.size() as u64;
-    Ok((size >= min_size && size <= max_size).then_some(size))
+    Ok(size_bounds.contains(&size).then_some(size))
 }
 
 async fn dir_open_part(
@@ -418,12 +417,11 @@ impl DownloadStorage {
     pub(crate) async fn is_complete(
         &self,
         filename: &str,
-        min_size: u64,
-        max_size: u64,
+        size_bounds: std::ops::RangeInclusive<u64>,
     ) -> Result<Option<u64>, String> {
         match self {
-            Self::Opfs(dir) => dir_is_complete(dir, filename, min_size, max_size, true).await,
-            Self::Directory(dir) => dir_is_complete(dir, filename, min_size, max_size, false).await,
+            Self::Opfs(dir) => dir_is_complete(dir, filename, size_bounds, true).await,
+            Self::Directory(dir) => dir_is_complete(dir, filename, size_bounds, false).await,
         }
     }
 

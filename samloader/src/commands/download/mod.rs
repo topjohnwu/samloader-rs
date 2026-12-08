@@ -25,16 +25,16 @@ use samloader_fus::{
 };
 use std::error::Error;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
 
-fn is_complete(path: &Path, size_bounds: (u64, u64)) -> bool {
-    let (min_size, max_size) = size_bounds;
+fn is_complete(path: &Path, size_bounds: RangeInclusive<u64>) -> bool {
     !part_path_for(path).exists()
         && path
             .metadata()
-            .is_ok_and(|meta| meta.is_file() && (min_size..=max_size).contains(&meta.len()))
+            .is_ok_and(|meta| meta.is_file() && size_bounds.contains(&meta.len()))
 }
 
 struct CancelGuard {
@@ -275,7 +275,7 @@ async fn download_archive(
     for entry in selected {
         let final_path = out_dir.join(entry.name());
         let size = entry.uncompressed_size();
-        if !args.force && is_complete(&final_path, (size, size)) {
+        if !args.force && is_complete(&final_path, size..=size) {
             println!(
                 "File already exists and is complete: {}",
                 final_path.display()
@@ -331,9 +331,7 @@ async fn download_archive(
 
 /// Downloads and decrypts (and by default extracts) a firmware from Samsung's update servers.
 pub(crate) async fn run(args: DownloadArgs, verbose: bool) -> Result<(), Box<dyn Error>> {
-    let client = FusClient::new()
-        .await
-        .map_err(|e| format!("Unable to establish FusClient: {e}"))?;
+    let client = FusClient::new().map_err(|e| format!("Failed to initialize FUS client: {e}"))?;
     let version = match &args.version {
         Some(v) => v.clone(),
         None => {
@@ -470,17 +468,17 @@ mod tests {
 
         let file = dir.join("fw.zip");
         std::fs::write(&file, vec![0u8; 100]).unwrap();
-        assert!(is_complete(&file, (90, 100)));
-        assert!(!is_complete(&file, (101, 200)));
+        assert!(is_complete(&file, 90..=100));
+        assert!(!is_complete(&file, 101..=200));
 
         // Presence of a sibling `.part` file means an interrupted `--force` download
         // is still in progress and must not be skipped as complete.
         let part = part_path_for(&file);
         std::fs::write(&part, b"in-progress").unwrap();
-        assert!(!is_complete(&file, (90, 100)));
+        assert!(!is_complete(&file, 90..=100));
 
         std::fs::remove_file(&part).unwrap();
-        assert!(is_complete(&file, (90, 100)));
+        assert!(is_complete(&file, 90..=100));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

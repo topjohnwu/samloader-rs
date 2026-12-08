@@ -260,15 +260,15 @@ impl BinaryInform {
         self.size
     }
 
-    /// Inclusive `(min_size, max_size)` byte length bounds of the decrypted payload.
+    /// Inclusive byte length range of the decrypted payload.
     ///
-    /// Encrypted FUS files may include up to 16 trailing PKCS#7 padding bytes stripped
-    /// at EOF, so non-empty packages have bounds `(size.saturating_sub(16), size)`.
-    pub const fn decrypted_size_bounds(&self) -> (u64, u64) {
+    /// Encrypted FUS files may include up to 16 trailing PKCS#7 padding bytes
+    /// stripped at EOF, so non-empty packages have bounds `size.saturating_sub(16)..=size`.
+    pub const fn decrypted_size_bounds(&self) -> std::ops::RangeInclusive<u64> {
         if self.size == 0 {
-            (0, 0)
+            0..=0
         } else {
-            (self.size.saturating_sub(16), self.size)
+            self.size.saturating_sub(16)..=self.size
         }
     }
 
@@ -531,7 +531,7 @@ mod tests {
             "GT-I9305_XSP_10_20140109111610_rk8g0x6leq_fac.zip"
         );
         assert_eq!(info.encrypted_size(), 1029656336);
-        assert_eq!(info.decrypted_size_bounds(), (1029656320, 1029656336));
+        assert_eq!(info.decrypted_size_bounds(), 1029656320..=1029656336);
         assert_eq!(info.region, "XSP");
         assert_eq!(info.model_type, "9");
         assert_eq!(info.path, "/neofus/9/");
@@ -573,9 +573,13 @@ mod tests {
             "SM-S931U1_1_20240101000000_abcdefghij_fac.zip"
         );
         assert_eq!(info.encrypted_size(), 5000000000);
-        assert_eq!(info.decrypted_size_bounds(), (4999999984, 5000000000));
+        assert_eq!(info.decrypted_size_bounds(), 4999999984..=5000000000);
         assert_eq!(info.region, "XAA");
         assert_eq!(info.key, fast_md5::digest(b"931U1UEU1S931U1U"));
+
+        let mut empty = info.clone();
+        empty.size = 0;
+        assert_eq!(empty.decrypted_size_bounds(), 0..=0);
 
         let mut mutated = info.clone();
         mutated.size += 16;

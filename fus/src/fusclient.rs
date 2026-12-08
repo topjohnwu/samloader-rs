@@ -103,19 +103,6 @@ async fn fetch_smart_history(
     xml::parse_history_xml(&xml)
 }
 
-/// Fetches the historical list of released firmware versions for the target model and region
-/// using the supplied [`HttpClient`].
-pub async fn fetch_history(
-    client: &impl HttpClient,
-    model: &str,
-    region: &str,
-) -> Result<VersionInfo> {
-    match fetch_smart_history(client, model, region).await {
-        Ok(info) => Ok(info),
-        Err(_) => fetch_version_xml(client, model, region).await,
-    }
-}
-
 /// Authentication token state. The download GET signs every request with
 /// `nonce`/`auth`; these expire, so they live behind a lock and are shared
 /// by reference across all download tasks (which only read them) and the
@@ -138,33 +125,62 @@ impl AuthState {
 pub struct FusClient<C> {
     client: C,
     auth_state: Mutex<AuthState>,
+    /// Serializes authenticated FUS control-plane RPCs across
+    /// `ensure_nonce -> build XML (<LOGIC_CHECK>) -> POST -> nonce rotation`.
+    rpc_lock: AsyncMutex<()>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl FusClient<ReqwestClient> {
-    /// Creates a new `FusClient` using the default `ReqwestClient` and initiates
-    /// the standard FUS handshake to generate a session nonce.
-    pub async fn new() -> Result<Self> {
-        Self::with_client(ReqwestClient::new()?).await
+    /// Creates a new `FusClient` using the default `ReqwestClient`.
+    ///
+    /// No network request is performed until an authenticated endpoint is called.
+    pub fn new() -> Result<Self> {
+        Ok(Self::with_client(ReqwestClient::new()?))
     }
 }
 
 impl<C: HttpClient> FusClient<C> {
-    /// Creates a new `FusClient` backed by `client` and initiates the standard FUS
-    /// handshake to generate a session nonce.
-    pub async fn with_client(client: C) -> Result<Self> {
-        let fus = Self {
+    /// Creates a new `FusClient` backed by `client` without performing network I/O.
+    pub fn with_client(client: C) -> Self {
+        Self {
             client,
             auth_state: Mutex::new(AuthState::default()),
+            rpc_lock: AsyncMutex::new(()),
+        }
+    }
+
+    async fn generate_nonce_locked(&self) -> Result<String> {
+        let resp = self
+            .make_req("NF_SmartDownloadGenerateNonce.do", "")
+            .await?;
+        let nonce = resp
+            .header("nonce")
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| {
+                Error::InvalidResponse("missing nonce header in GenerateNonce response".into())
+            })?;
+        Ok(nonce.to_owned())
+    }
+
+    async fn ensure_nonce_locked(&self) -> Result<String> {
+        let existing = {
+            let state = self.auth_state.lock().unwrap();
+            (!state.nonce.is_empty()).then(|| state.nonce.clone())
         };
-        fus.generate_nonce().await?;
-        Ok(fus)
+        if let Some(nonce) = existing {
+            return Ok(nonce);
+        }
+        self.generate_nonce_locked().await
     }
 
     /// Fetches the historical list of released firmware versions for the target model and region,
     /// reusing this client's underlying HTTP transport.
     pub async fn fetch_history(&self, model: &str, region: &str) -> Result<VersionInfo> {
-        fetch_history(&self.client, model, region).await
+        match fetch_smart_history(&self.client, model, region).await {
+            Ok(info) => Ok(info),
+            Err(_) => fetch_version_xml(&self.client, model, region).await,
+        }
     }
 
     /// Queries the server for firmware binary metadata matching the requested model, region, and version.
@@ -175,15 +191,14 @@ impl<C: HttpClient> FusClient<C> {
         version: &str,
     ) -> Result<BinaryInform> {
         let fw = xml::normalize_version(version);
-        let nonce = self.auth_state.lock().unwrap().nonce.clone();
-        let req_xml = xml::binary_inform_req_xml(model, region, &fw, &nonce);
-
-        let xml = self
-            .make_req("NF_SmartDownloadBinaryInform.do", &req_xml)
-            .await?
-            .into_text()
-            .await?;
-
+        let resp = {
+            let _guard = self.rpc_lock.lock().await;
+            let nonce = self.ensure_nonce_locked().await?;
+            let req_xml = xml::binary_inform_req_xml(model, region, &fw, &nonce);
+            self.make_req("NF_SmartDownloadBinaryInform.do", &req_xml)
+                .await?
+        };
+        let xml = resp.into_text().await?;
         BinaryInform::parse(&xml)
     }
 
@@ -221,14 +236,8 @@ impl<C: HttpClient> FusClient<C> {
         Ok(resp)
     }
 
-    async fn generate_nonce(&self) -> std::result::Result<(), HttpError> {
-        self.make_req("NF_SmartDownloadGenerateNonce.do", "")
-            .await?;
-        Ok(())
-    }
-
-    async fn send_init_download(&self, info: &BinaryInform) -> Result<()> {
-        let nonce = self.auth_state.lock().unwrap().nonce.clone();
+    async fn send_init_download_locked(&self, info: &BinaryInform) -> Result<C::Response> {
+        let nonce = self.ensure_nonce_locked().await?;
         let init_xml = xml::binary_init_req_xml(
             &info.filename,
             &nonce,
@@ -236,11 +245,17 @@ impl<C: HttpClient> FusClient<C> {
             &info.model_type,
             &info.region,
         );
-        let xml = self
+        Ok(self
             .make_req("NF_SmartDownloadBinaryInitForMass.do", &init_xml)
-            .await?
-            .into_text()
-            .await?;
+            .await?)
+    }
+
+    async fn send_init_download(&self, info: &BinaryInform) -> Result<()> {
+        let resp = {
+            let _guard = self.rpc_lock.lock().await;
+            self.send_init_download_locked(info).await?
+        };
+        let xml = resp.into_text().await?;
         xml::check_xml_status(&xml)
     }
 
@@ -270,6 +285,13 @@ pub struct DownloadSession<C> {
     /// serializes reauth: a token expiry observed by many download tasks at
     /// once triggers a single refresh, and the rest reuse its result.
     reauth_gen: AsyncMutex<u64>,
+}
+
+impl<C> DownloadSession<C> {
+    /// Returns the resolved firmware metadata for this download session.
+    pub fn info(&self) -> &BinaryInform {
+        &self.info
+    }
 }
 
 impl<C: HttpClient> DownloadSession<C> {
@@ -354,8 +376,18 @@ impl<C: HttpClient> DownloadSession<C> {
         if *generation != gen_seen {
             return;
         }
-        if self.client.generate_nonce().await.is_ok()
-            && self.client.send_init_download(&self.info).await.is_ok()
+        let init_resp = {
+            let _guard = self.client.rpc_lock.lock().await;
+            if self.client.generate_nonce_locked().await.is_err() {
+                return;
+            }
+            match self.client.send_init_download_locked(&self.info).await {
+                Ok(resp) => resp,
+                Err(_) => return,
+            }
+        };
+        if let Ok(xml) = init_resp.into_text().await
+            && xml::check_xml_status(&xml).is_ok()
         {
             *generation += 1;
         }
@@ -414,10 +446,7 @@ mod tests {
         info: BinaryInform,
     ) -> Result<DownloadSession<MockClient>> {
         let mut session = DownloadSession {
-            client: FusClient {
-                client,
-                auth_state: Mutex::new(AuthState::default()),
-            },
+            client: FusClient::with_client(client),
             info,
             decrypted_size: 0,
             reauth_gen: AsyncMutex::new(0),
@@ -506,11 +535,13 @@ mod tests {
         });
 
         block_on(async {
-            let fus = FusClient::with_client(client).await.unwrap();
+            let fus = FusClient::with_client(client);
+            assert!(seen_auth.lock().unwrap().is_empty());
 
-            // SmartHistory.do fails with 503 -> falls back cleanly to version.xml
+            // SmartHistory.do fails with 503 -> falls back cleanly to version.xml without GenerateNonce
             let hist = fus.fetch_history("SM-S931U1", "XAA").await.unwrap();
             assert_eq!(hist.latest, "A/B/C/A");
+            assert_eq!(seen_auth.lock().unwrap().len(), 2);
 
             let info = fus
                 .fetch_binary_info(
@@ -526,12 +557,132 @@ mod tests {
             let mut info = info;
             info.key = TEST_KEY;
             let session = fus.init_download(info).await.unwrap();
+            assert_eq!(
+                session.info().version(),
+                "S931U1UEU1AWF1/S931U1OYM1AWF1/S931U1UEU1AWF1/S931U1UEU1AWF1"
+            );
+            assert_eq!(session.info().encrypted_size(), enc_len as u64);
             assert_eq!(session.size(), 43);
 
             // Verify nonce rotation occurred between GenerateNonce -> BinaryInform -> BinaryInitForMass
             let auths = seen_auth.lock().unwrap();
             assert!(auths.iter().any(|h| h.contains("INITNONCE1234567")));
             assert!(auths.iter().any(|h| h.contains("ROTATEDNONCE1234")));
+        });
+    }
+
+    #[test]
+    fn test_lazy_nonce_serialization_and_validation() {
+        let inform_xml = r#"<FUSMsg><FUSBody>
+            <Results><Status>S00</Status></Results>
+            <Put>
+                <BINARY_NAME><Data>SM-S931U1_1_20240101000000_abcdefghij_fac.zip.enc4</Data></BINARY_NAME>
+                <BINARY_BYTE_SIZE><Data>0</Data></BINARY_BYTE_SIZE>
+                <BINARY_LOCAL_CODE><Data>XAA</Data></BINARY_LOCAL_CODE>
+                <BINARY_MODEL_NAME><Data>SM-S931U1</Data></BINARY_MODEL_NAME>
+                <BINARY_SW_VERSION><Data>A/B/C/A</Data></BINARY_SW_VERSION>
+                <DEVICE_MODEL_TYPE><Data>9</Data></DEVICE_MODEL_TYPE>
+                <MODEL_PATH><Data>/neofus/9/</Data></MODEL_PATH>
+                <LOGIC_VALUE_FACTORY><Data>1234567890abcdef</Data></LOGIC_VALUE_FACTORY>
+            </Put>
+        </FUSBody></FUSMsg>"#;
+
+        const INIT_NONCE: &str = "0000000000000000";
+        const ROTATED_NONCE: &str = "1111111111111111";
+        let init_auth = auth::format_auth_header(INIT_NONCE, &auth::decrypt_nonce(INIT_NONCE));
+        let rotated_auth =
+            auth::format_auth_header(ROTATED_NONCE, &auth::decrypt_nonce(ROTATED_NONCE));
+
+        let nonce_calls = Arc::new(AtomicUsize::new(0));
+        let inform_calls = Arc::new(AtomicUsize::new(0));
+        let nc = Arc::clone(&nonce_calls);
+        let ic = Arc::clone(&inform_calls);
+
+        let dedup_client = MockClient::from_handler(move |req| {
+            if req.url.contains("NF_SmartDownloadGenerateNonce.do") {
+                nc.fetch_add(1, Ordering::SeqCst);
+                return Box::pin(async {
+                    let mut yielded = false;
+                    futures::future::poll_fn(move |cx| {
+                        if !yielded {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(Ok(
+                                MockResponse::ok_bytes(Vec::new()).with_header("nonce", INIT_NONCE)
+                            ))
+                        }
+                    })
+                    .await
+                });
+            }
+            let seq = ic.fetch_add(1, Ordering::SeqCst);
+            let auth_hdr = req.header("Authorization").unwrap_or_default().to_owned();
+            let req_body = std::str::from_utf8(req.body.unwrap_or_default())
+                .unwrap()
+                .to_owned();
+            // Concurrent requests must serialize so `<LOGIC_CHECK>` and `Authorization`
+            // observe the exact same nonce even across nonce rotation.
+            let body = inform_xml.as_bytes().to_vec();
+            if seq == 0 {
+                assert_eq!(auth_hdr, init_auth);
+                assert!(
+                    req_body.contains("<LOGIC_CHECK><Data>AAAAAAAAAAAAAAAA</Data></LOGIC_CHECK>")
+                );
+                return Box::pin(async move {
+                    let mut yielded = false;
+                    futures::future::poll_fn(move |cx| {
+                        if !yielded {
+                            yielded = true;
+                            cx.waker().wake_by_ref();
+                            std::task::Poll::Pending
+                        } else {
+                            std::task::Poll::Ready(Ok(MockResponse::ok_bytes(body.clone())
+                                .with_header("nonce", ROTATED_NONCE)))
+                        }
+                    })
+                    .await
+                });
+            }
+            assert_eq!(auth_hdr, rotated_auth);
+            assert!(req_body.contains("<LOGIC_CHECK><Data>////////////////</Data></LOGIC_CHECK>"));
+            Box::pin(async move { Ok(MockResponse::ok_bytes(body)) })
+        });
+
+        block_on(async {
+            let fus = FusClient::with_client(dedup_client);
+            assert_eq!(nonce_calls.load(Ordering::SeqCst), 0);
+
+            let (r1, r2) = futures::join!(
+                fus.fetch_binary_info("SM-S931U1", "XAA", "A/B/C"),
+                fus.fetch_binary_info("SM-S931U1", "XAA", "A/B/C"),
+            );
+            r1.unwrap();
+            r2.unwrap();
+            assert_eq!(nonce_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(inform_calls.load(Ordering::SeqCst), 2);
+
+            // Absent or empty `nonce` header on GenerateNonce is rejected before BinaryInform
+            for empty_val in [None, Some("")] {
+                let bad_nonce = FusClient::with_client(MockClient::from_handler(move |req| {
+                    if req.url.contains("NF_SmartDownloadGenerateNonce.do") {
+                        return Box::pin(async move {
+                            let resp = MockResponse::ok_bytes(Vec::new());
+                            Ok(match empty_val {
+                                Some(v) => resp.with_header("nonce", v),
+                                None => resp,
+                            })
+                        });
+                    }
+                    Box::pin(async { unreachable!("must fail before BinaryInform") })
+                }));
+                let err = bad_nonce
+                    .fetch_binary_info("SM-S931U1", "XAA", "A/B/C")
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::InvalidResponse(_)));
+            }
         });
     }
 
@@ -792,7 +943,8 @@ mod tests {
                 let s3_xml = br#"<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>"#.to_vec();
                 Box::pin(async move { Ok(MockResponse::with_status(403, s3_xml)) })
             });
-            let err = fetch_history(&s3_client, "SM-968B", "BRI")
+            let err = FusClient::with_client(s3_client)
+                .fetch_history("SM-968B", "BRI")
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -807,7 +959,8 @@ mod tests {
                 }
                 Box::pin(async { Ok(MockResponse::with_status(404, Vec::new())) })
             });
-            let err = fetch_history(&not_found_client, "SM-968B", "BRI")
+            let err = FusClient::with_client(not_found_client)
+                .fetch_history("SM-968B", "BRI")
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::FirmwareNotFound { .. }));
@@ -819,7 +972,8 @@ mod tests {
                 let html = b"<HTML><HEAD><TITLE>Access Denied</TITLE></HEAD></HTML>".to_vec();
                 Box::pin(async move { Ok(MockResponse::with_status(403, html)) })
             });
-            let err = fetch_history(&cdn_403_client, "SM-S931U1", "XAA")
+            let err = FusClient::with_client(cdn_403_client)
+                .fetch_history("SM-S931U1", "XAA")
                 .await
                 .unwrap_err();
             assert!(matches!(err, Error::Http(HttpError::Status(403))));

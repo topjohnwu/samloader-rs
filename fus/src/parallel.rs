@@ -164,8 +164,8 @@ impl<S: DataSource> ParallelDataSource<S> {
     }
 
     /// Configures this source to report progress and warnings to `observer`.
-    pub fn with_observer<O: TransferObserver + 'static>(mut self, observer: Arc<O>) -> Self {
-        self.observer = observer;
+    pub fn with_observer(mut self, observer: impl TransferObserver + 'static) -> Self {
+        self.observer = Arc::new(observer);
         self
     }
 }
@@ -1400,6 +1400,9 @@ mod tests {
         let obs = Arc::new(RecordingObserver::new());
         let parallel = ParallelDataSource::new(src, 4).with_observer(Arc::clone(&obs));
         assert_eq!(parallel.size(), payload.len() as u64);
+
+        // Non-Arc observers can also be passed directly without manual Arc wrapping.
+        let _direct = ParallelDataSource::new(payload.as_slice(), 1).with_observer(());
 
         block_on_tokio(async {
             // 1. Empty slice, empty source, and empty/OOB ranges make zero fetch_range calls

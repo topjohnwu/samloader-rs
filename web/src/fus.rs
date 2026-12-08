@@ -634,8 +634,9 @@ pub async fn fus_fetch_history(
         return Err(JsValue::from_str("Model and region must not be empty"));
     }
 
-    let http = JsHttpClient::new(transport);
-    let info = samloader_fus::fetch_history(&http, model, region)
+    let client = FusClient::with_client(JsHttpClient::new(transport));
+    let info = client
+        .fetch_history(model, region)
         .await
         .map_err(to_js_err)?;
 
@@ -668,9 +669,7 @@ pub async fn fus_inspect_firmware(
         ));
     }
 
-    let client = FusClient::with_client(JsHttpClient::new(transport))
-        .await
-        .map_err(to_js_err)?;
+    let client = FusClient::with_client(JsHttpClient::new(transport));
     let info = client
         .fetch_binary_info(model, region, version)
         .await
@@ -728,11 +727,7 @@ pub async fn fus_download(
 
     let storage = DownloadStorage::open(&target);
 
-    let client = run_cancellable(
-        &cancel,
-        FusClient::with_client(JsHttpClient::new(transport)),
-    )
-    .await?;
+    let client = FusClient::with_client(JsHttpClient::new(transport));
     let info = run_cancellable(
         &cancel,
         client.fetch_binary_info(&parsed.model, &parsed.region, &parsed.version),
@@ -750,14 +745,14 @@ pub async fn fus_download(
 
     match parsed.mode {
         DownloadMode::Zip => {
-            let progress = ProgressState::new_arc(1, size_bounds.1, on_progress);
+            let progress = ProgressState::new_arc(1, *size_bounds.end(), on_progress);
 
             let existing_size = if parsed.force {
                 None
             } else {
                 run_cancellable(
                     &cancel,
-                    storage.is_complete(&decrypted_filename, size_bounds.0, size_bounds.1),
+                    storage.is_complete(&decrypted_filename, size_bounds),
                 )
                 .await?
             };
@@ -811,7 +806,7 @@ pub async fn fus_download(
                 }
                 let size = entry.uncompressed_size();
                 let complete = !parsed.force
-                    && run_cancellable(&cancel, storage.is_complete(entry.name(), size, size))
+                    && run_cancellable(&cancel, storage.is_complete(entry.name(), size..=size))
                         .await?
                         .is_some();
                 to_open.push((!complete).then_some(entry));
