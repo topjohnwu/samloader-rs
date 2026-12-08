@@ -29,24 +29,20 @@ mod fusclient;
 mod http;
 mod odin;
 mod parallel;
-mod stream;
+mod resumable;
 #[cfg(test)]
 mod test_util;
 mod transfer;
 mod xml;
 mod zip;
 
-// General-purpose data & streaming building blocks
+// General-purpose data & resumable transfer building blocks
 pub use data::DataSource;
 pub use parallel::{ParallelDataSource, TransferObserver, TransferWarning};
-pub use stream::{Checkpoint, DataStream, OffsetCheckpoint, ResumableAsyncRead, ResumableStream};
-pub use transfer::{
-    PartSink, TransferConfig, TransferError, validate_resume_checkpoint, write_resumable_stream,
-};
+pub use resumable::Resumable;
+pub use transfer::{PartSink, TransferConfig, TransferError, TransferStart, transfer_resumable};
 
 // Domain implementers
-pub use checkpoint::{CheckpointMeta, CheckpointState};
-pub use decoder::ZipCheckpoint;
 pub use error::{Error, HttpError, Result};
 pub use fusclient::{DownloadSession, FusClient, fetch_history};
 pub use http::{HttpClient, HttpMethod, HttpRequest, HttpResponse};
@@ -57,7 +53,6 @@ pub use xml::{BinaryInform, VersionInfo};
 pub use zip::{ZipArchive, ZipEntry, ZipEntryStream};
 
 // Re-export public dependencies to avoid type mismatch and SemVer issues in public APIs.
-pub use binrw;
 pub use futures;
 
 #[cfg(doctest)]

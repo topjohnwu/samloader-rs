@@ -366,11 +366,9 @@ pub(crate) struct TransferProgress<'a> {
 }
 
 impl TransferProgress<'_> {
-    /// Returns a thread-safe callback that advances the progress bar as output bytes
-    /// are written to disk.
-    pub(crate) fn on_written(&self) -> impl Fn(u64) + Send + 'static {
-        let pb = self.pb.clone();
-        move |bytes| pb.inc(bytes)
+    /// Advances the progress bar as output bytes are written to disk.
+    pub(crate) fn inc_written(&self, bytes: u64) {
+        self.pb.inc(bytes);
     }
 
     /// Marks the transfer complete and finishes the bar at `target_size`.
@@ -510,12 +508,11 @@ mod tests {
         obs.on_bytes(6 * mib, 6 * mib);
         assert_eq!(m1.wire_bytes.load(Ordering::Relaxed), 14 * mib);
         assert_eq!(m1.net_comp_bytes.load(Ordering::Relaxed), 10 * mib);
-        let on_written1 = p1.on_written();
-        on_written1(10 * mib);
+        p1.inc_written(10 * mib);
         *m1.window.lock().unwrap() = RateWindow::new(now - Duration::from_secs(1), resumed_uncomp);
         assert_eq!(format_eta(&pb1, &m1, now), "00:00:02");
 
-        on_written1(20 * mib);
+        p1.inc_written(20 * mib);
         assert_eq!(pb1.position(), target_uncomp);
         pb1.set_elapsed(Duration::from_secs(2));
         p1.finish();
@@ -541,7 +538,7 @@ mod tests {
         assert_eq!(m2.net_comp_bytes.load(Ordering::Relaxed), 0);
 
         obs.on_bytes(8 * mib, 8 * mib);
-        p2.on_written()(16 * mib);
+        p2.inc_written(16 * mib);
         pb2.set_elapsed(Duration::from_secs(1));
         p2.finish();
         assert!(obs.active.read().unwrap().is_none());

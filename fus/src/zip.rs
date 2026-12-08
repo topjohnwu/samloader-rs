@@ -17,7 +17,7 @@
 use crate::data::DataSource;
 use crate::decoder::{ZipCheckpoint, ZipEntryReader};
 use crate::error::{Error, Result};
-use crate::stream::{Checkpoint, ResumableAsyncRead, ResumableStream};
+use crate::resumable::{Checkpoint, Resumable, ResumableAsyncRead, sealed::ResumableInternal};
 use rawzip::{CompressionMethod, ReaderAt, ZipArchiveEntryWayfinder, ZipLocator};
 use std::io;
 use std::ops::Range;
@@ -310,16 +310,8 @@ impl<'a, S: DataSource> ZipEntryStream<'a, S> {
     }
 }
 
-impl<'s, S: DataSource> ResumableStream for ZipEntryStream<'s, S> {
+impl<'s, S: DataSource> ResumableInternal for ZipEntryStream<'s, S> {
     type Checkpoint = ZipCheckpoint;
-
-    fn output_size(&self) -> u64 {
-        self.entry.uncompressed_size()
-    }
-
-    fn source_size(&self) -> u64 {
-        self.entry.compressed_size()
-    }
 
     fn resume_dict_len(&self, checkpoint: &ZipCheckpoint) -> Option<usize> {
         checkpoint.resume_dict_len(
@@ -329,7 +321,9 @@ impl<'s, S: DataSource> ResumableStream for ZipEntryStream<'s, S> {
         )
     }
 
-    async fn open(&self) -> io::Result<impl ResumableAsyncRead<Checkpoint = ZipCheckpoint>> {
+    async fn open_resumable(
+        &self,
+    ) -> io::Result<impl ResumableAsyncRead<Checkpoint = ZipCheckpoint>> {
         let reader = self
             .source
             .fetch_range(self.compressed_range_from(0))
@@ -367,6 +361,16 @@ impl<'s, S: DataSource> ResumableStream for ZipEntryStream<'s, S> {
             *checkpoint,
             dict,
         )
+    }
+}
+
+impl<'s, S: DataSource> Resumable for ZipEntryStream<'s, S> {
+    fn output_size(&self) -> u64 {
+        self.entry.uncompressed_size()
+    }
+
+    fn source_size(&self) -> u64 {
+        self.entry.compressed_size()
     }
 }
 
@@ -454,7 +458,7 @@ mod tests {
             assert_eq!(out, ap_data);
 
             // Mid-entry checkpoint + resume() for Stored entry
-            let mut bl_reader = bl_stream.open().await.unwrap();
+            let mut bl_reader = bl_stream.open_resumable().await.unwrap();
             let mut head = [0u8; 10];
             let n = bl_reader.read(&mut head).await.unwrap();
             assert_eq!(n, 10);
@@ -473,7 +477,7 @@ mod tests {
             assert_eq!(resumed_bl, bl_data);
 
             // Mid-entry checkpoint + resume() for Deflate entry
-            let mut ap_reader = ap_stream.open().await.unwrap();
+            let mut ap_reader = ap_stream.open_resumable().await.unwrap();
             let mut partial = Vec::new();
             let mut buf = vec![0u8; 8192];
             let cp = loop {

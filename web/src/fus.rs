@@ -21,9 +21,9 @@ use crate::{js_obj, to_js_err};
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared, select, try_join_all};
 use samloader_fus::{
-    Checkpoint, CheckpointState, DataSource, DataStream, FusClient, OdinComponent,
-    ParallelDataSource, PartSink, ResumableStream, TransferConfig, TransferError, TransferObserver,
-    TransferWarning, ZipArchive, ZipEntry, validate_resume_checkpoint, write_resumable_stream,
+    DataSource, FusClient, OdinComponent, ParallelDataSource, PartSink, Resumable, TransferConfig,
+    TransferError, TransferObserver, TransferStart, TransferWarning, ZipArchive, ZipEntry,
+    transfer_resumable,
 };
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -31,13 +31,12 @@ use std::future::Future;
 use std::io;
 use std::pin::pin;
 use std::sync::Arc;
+use std::time::Duration;
 use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
 
 const CHECKPOINT_INTERVAL: u64 = 128 * 1024 * 1024;
-const CHECKPOINT_MAX_WAIT_MS: f64 = 15_000.0;
-const WRITE_BUF_SIZE: usize = 2 * 1024 * 1024;
-const COALESCE_MAX_WAIT_MS: f64 = 250.0;
+const CHECKPOINT_MAX_WAIT: Duration = Duration::from_secs(15);
 const PROGRESS_THROTTLE_MS: f64 = 100.0;
 const DEFAULT_CONCURRENCY: usize = 6;
 const MIN_CONCURRENCY: usize = 1;
@@ -411,12 +410,33 @@ struct TransferContext<'a> {
 struct WebPartSink<'a> {
     part: &'a mut PartHandle,
     filename: &'a str,
+    file_index: usize,
+    target_size: u64,
     progress: &'a ProgressState,
 }
 
 impl PartSink for WebPartSink<'_> {
-    fn now_ms(&self) -> f64 {
-        js_sys::Date::now()
+    async fn existing_len(&mut self) -> io::Result<u64> {
+        self.part.size().await.map_err(io::Error::other)
+    }
+
+    async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let chunk = self
+            .part
+            .read_at(offset, buf.len())
+            .await
+            .map_err(io::Error::other)?;
+        let n = chunk.len().min(buf.len());
+        buf[..n].copy_from_slice(&chunk[..n]);
+        Ok(n)
+    }
+
+    async fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.part.truncate(len).await.map_err(io::Error::other)
+    }
+
+    async fn read_checkpoint(&mut self) -> io::Result<Option<Vec<u8>>> {
+        self.part.read_meta().await.map_err(io::Error::other)
     }
 
     async fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
@@ -437,6 +457,53 @@ impl PartSink for WebPartSink<'_> {
             ))
         })
     }
+
+    async fn clear_checkpoint(&mut self) -> io::Result<()> {
+        self.part.clear_meta().await.map_err(io::Error::other)
+    }
+
+    fn on_start(&mut self, start: TransferStart) {
+        let (start_pos, is_resumed) = match start {
+            TransferStart::Restarted => {
+                crate::progress::emit_log(&format!(
+                    "Existing partial download for '{}' is incompatible or corrupted, restarting from scratch...",
+                    self.filename
+                ));
+                crate::progress::emit_log(&format!(
+                    "Downloading {} ({} bytes)...",
+                    self.filename, self.target_size
+                ));
+                (0, false)
+            }
+            TransferStart::Resumed { output_offset, .. } => {
+                let pct = if self.target_size > 0 {
+                    (output_offset as f64 / self.target_size as f64) * 100.0
+                } else {
+                    100.0
+                };
+                crate::progress::emit_log(&format!(
+                    "Resuming {} ({output_offset} / {} bytes, {pct:.1}%)",
+                    self.filename, self.target_size
+                ));
+                (output_offset, true)
+            }
+            _ => {
+                crate::progress::emit_log(&format!(
+                    "Downloading {} ({} bytes)...",
+                    self.filename, self.target_size
+                ));
+                (0, false)
+            }
+        };
+
+        self.progress.start_file(
+            self.file_index,
+            self.filename,
+            start_pos,
+            self.target_size,
+            is_resumed,
+        );
+    }
 }
 
 fn transfer_err_to_js(err: TransferError, filename: &str, cancelled: bool) -> JsValue {
@@ -445,20 +512,16 @@ fn transfer_err_to_js(err: TransferError, filename: &str, cancelled: bool) -> Js
     } else if let TransferError::Io(e) = err {
         JsValue::from_str(&format!("Download failed for '{filename}': {e}"))
     } else {
-        unreachable!()
+        JsValue::from_str(&format!("Download failed for '{filename}': {err}"))
     }
 }
 
-async fn transfer_file<S>(
+async fn transfer_file<S: Resumable>(
     source: &S,
     filename: &str,
     file_index: usize,
     ctx: &TransferContext<'_>,
-) -> Result<u64, JsValue>
-where
-    S: ResumableStream,
-    S::Checkpoint: Into<CheckpointState> + TryFrom<CheckpointState>,
-{
+) -> Result<u64, JsValue> {
     if ctx.cancel.is_cancelled() {
         return Err(JsValue::from_str(CANCELLED_ERR));
     }
@@ -474,134 +537,27 @@ where
     }
 
     let target_size = source.output_size();
-    let transfer_res: Result<(), JsValue> = async {
-        let mut start_pos = 0u64;
-        let mut resumed_cp: Option<(S::Checkpoint, Vec<u8>)> = None;
-        let mut restarted = false;
+    let config = TransferConfig::default()
+        .with_checkpoint_interval(CHECKPOINT_INTERVAL)
+        .with_checkpoint_max_wait(Some(CHECKPOINT_MAX_WAIT));
 
-        if !ctx.force {
-            let existing_len = part.size().await.map_err(|e| JsValue::from_str(&e))?;
-            let meta_bytes = part.read_meta().await.map_err(|e| JsValue::from_str(&e))?;
-            let valid_resume = meta_bytes
-                .as_deref()
-                .and_then(|b| validate_resume_checkpoint(b, ctx.checksum, existing_len, source));
+    let mut sink = WebPartSink {
+        part: &mut part,
+        filename,
+        file_index,
+        target_size,
+        progress: ctx.progress,
+    };
 
-            if let Some((cp, dict_len)) = valid_resume {
-                start_pos = cp.output_offset();
-                if existing_len > start_pos {
-                    part.truncate(start_pos)
-                        .await
-                        .map_err(|e| JsValue::from_str(&e))?;
-                }
-                let mut dict = Vec::new();
-                if dict_len > 0 {
-                    let dict_offset = start_pos - dict_len as u64;
-                    let chunk = part
-                        .read_at(dict_offset, dict_len)
-                        .await
-                        .map_err(|e| JsValue::from_str(&e))?;
-                    if chunk.len() != dict_len {
-                        return Err(JsValue::from_str(&format!(
-                            "Short resume dictionary read for '{filename}': expected {dict_len} bytes, got {}",
-                            chunk.len()
-                        )));
-                    }
-                    dict = chunk;
-                }
-                resumed_cp = Some((cp, dict));
-            } else {
-                let had_prior_state = existing_len > 0 || meta_bytes.is_some();
-                if had_prior_state {
-                    part.truncate(0).await.map_err(|e| JsValue::from_str(&e))?;
-                    restarted = true;
-                }
-            }
-        }
-
-        if ctx.cancel.is_cancelled() {
-            return Err(JsValue::from_str(CANCELLED_ERR));
-        }
-
-        if restarted {
-            crate::progress::emit_log(&format!(
-                "Existing partial download for '{filename}' is incompatible or corrupted, restarting from scratch..."
-            ));
-        }
-
-        let is_resumed = resumed_cp.is_some();
-        if is_resumed {
-            let pct = if target_size > 0 {
-                (start_pos as f64 / target_size as f64) * 100.0
-            } else {
-                100.0
-            };
-            crate::progress::emit_log(&format!(
-                "Resuming {filename} ({start_pos} / {target_size} bytes, {pct:.1}%)"
-            ));
-        } else {
-            crate::progress::emit_log(&format!(
-                "Downloading {filename} ({target_size} bytes)..."
-            ));
-        }
-
-        ctx.progress
-            .start_file(file_index, filename, start_pos, target_size, is_resumed);
-
-        let config = TransferConfig {
-            write_buf_size: WRITE_BUF_SIZE,
-            checkpoint_interval: CHECKPOINT_INTERVAL,
-            coalesce_max_wait_ms: COALESCE_MAX_WAIT_MS,
-            checkpoint_max_wait_ms: Some(CHECKPOINT_MAX_WAIT_MS),
-        };
-        let mut sink = WebPartSink {
-            part: &mut part,
-            filename,
-            progress: ctx.progress,
-        };
-
-        match resumed_cp {
-            Some((cp, dict)) => {
-                let reader = ctx
-                    .cancel
-                    .run(source.resume(&cp, &dict))
-                    .await
-                    .map_err(|()| JsValue::from_str(CANCELLED_ERR))?
-                    .map_err(|e| JsValue::from_str(&format!("Failed to resume '{filename}': {e}")))?;
-                drop(dict);
-                write_resumable_stream(
-                    reader,
-                    &mut sink,
-                    start_pos,
-                    target_size,
-                    ctx.checksum,
-                    &config,
-                    ctx.cancel.wait_cancelled(),
-                )
-                .await
-                .map_err(|e| transfer_err_to_js(e, filename, ctx.cancel.is_cancelled()))
-            }
-            None => {
-                let reader = ctx
-                    .cancel
-                    .run(source.open())
-                    .await
-                    .map_err(|()| JsValue::from_str(CANCELLED_ERR))?
-                    .map_err(|e| JsValue::from_str(&format!("Failed to start '{filename}': {e}")))?;
-                write_resumable_stream(
-                    reader,
-                    &mut sink,
-                    0,
-                    target_size,
-                    ctx.checksum,
-                    &config,
-                    ctx.cancel.wait_cancelled(),
-                )
-                .await
-                .map_err(|e| transfer_err_to_js(e, filename, ctx.cancel.is_cancelled()))
-            }
-        }
-    }
-    .await;
+    let transfer_res = transfer_resumable(
+        source,
+        &mut sink,
+        ctx.checksum,
+        &config,
+        ctx.cancel.wait_cancelled(),
+    )
+    .await
+    .map_err(|e| transfer_err_to_js(e, filename, ctx.cancel.is_cancelled()));
 
     match transfer_res {
         Ok(()) => {
@@ -817,7 +773,6 @@ pub async fn fus_download(
 
                 let parallel = ParallelDataSource::new(session, parsed.concurrency)
                     .with_observer(Arc::clone(&progress));
-                let stream = DataStream::new(parallel);
 
                 let ctx = TransferContext {
                     storage: &storage,
@@ -826,7 +781,7 @@ pub async fn fus_download(
                     cancel: &cancel,
                     progress: &progress,
                 };
-                let written = transfer_file(&stream, &decrypted_filename, 1, &ctx).await?;
+                let written = transfer_file(&parallel, &decrypted_filename, 1, &ctx).await?;
 
                 push_downloaded_file(&files_js, &decrypted_filename, None, written);
             }

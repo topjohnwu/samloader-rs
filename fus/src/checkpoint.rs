@@ -15,19 +15,19 @@
 //! Versioned (`SAMLOADR` v5) resumable download checkpoint metadata serialization.
 
 use crate::decoder::ZipCheckpoint;
-use crate::stream::OffsetCheckpoint;
+use crate::resumable::OffsetCheckpoint;
 use binrw::{BinRead, BinWrite, binrw};
 use std::io::Cursor;
 
 const META_VERSION: u32 = 5;
 
-/// Polymorphic mid-stream checkpoint payload supporting raw offset streams and
-/// ZIP archive entry streams.
+/// Polymorphic mid-stream checkpoint payload supporting raw offset transfers and
+/// ZIP archive entry transfers.
 #[binrw]
 #[brw(little)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CheckpointState {
-    /// Raw byte-offset checkpoint for [`DataStream`](crate::DataStream) transfers.
+pub(crate) enum CheckpointState {
+    /// Raw byte-offset checkpoint for [`DataSource`](crate::DataSource) transfers.
     #[brw(magic = 1u8)]
     Offset(OffsetCheckpoint),
     /// ZIP entry checkpoint for [`ZipEntryStream`](crate::ZipEntryStream) transfers.
@@ -75,26 +75,26 @@ impl TryFrom<CheckpointState> for ZipCheckpoint {
 #[brw(little, magic = b"SAMLOADR")]
 #[br(import(expected_checksum: [u8; 16], expected_size: u64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CheckpointMeta {
+pub(crate) struct CheckpointMeta {
     #[br(temp, assert(version == META_VERSION))]
     #[bw(calc = META_VERSION)]
     version: u32,
 
     /// Build fingerprint checksum identifying the source firmware binary.
     #[br(assert(checksum == expected_checksum))]
-    pub checksum: [u8; 16],
+    pub(crate) checksum: [u8; 16],
 
     /// Expected byte length of the completed output file.
     #[br(assert(target_size == expected_size))]
-    pub target_size: u64,
+    pub(crate) target_size: u64,
 
     /// Serialized mid-stream checkpoint state.
-    pub state: CheckpointState,
+    pub(crate) state: CheckpointState,
 }
 
 impl CheckpointMeta {
     /// Serializes this metadata record into its `SAMLOADR` v5 binary format.
-    pub fn to_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_bytes(self) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::with_capacity(64));
         self.write(&mut cursor)
             .expect("in-memory checkpoint serialization cannot fail");
@@ -103,7 +103,7 @@ impl CheckpointMeta {
 
     /// Parses and validates a `SAMLOADR` v5 metadata record against `expected_checksum`
     /// and `expected_size`, rejecting truncated, overlong, or mismatched payloads.
-    pub fn from_bytes(
+    pub(crate) fn from_bytes(
         bytes: &[u8],
         expected_checksum: [u8; 16],
         expected_size: u64,

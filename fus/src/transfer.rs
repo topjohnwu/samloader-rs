@@ -12,30 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared resumable checkpoint validation and coalesced stream transfer engine.
+//! Encapsulated resumable download validation, dictionary loading, and coalesced stream transfer.
 
 use crate::checkpoint::{CheckpointMeta, CheckpointState};
-use crate::compat::MaybeSend;
-use crate::stream::{Checkpoint, ResumableAsyncRead, ResumableStream};
-use futures::future::{Either, select};
+use crate::compat::{Clock, MaybeSend};
+use crate::resumable::{Checkpoint, Resumable, ResumableAsyncRead};
+use futures::future::{Either, poll_fn, select};
 use futures::io::AsyncReadExt;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::pin::pin;
+use std::pin::{Pin, pin};
+use std::task::Poll;
+use std::time::Duration;
+
+const DEFAULT_WRITE_BUF_SIZE: usize = 2 * 1024 * 1024;
+const DEFAULT_CHECKPOINT_INTERVAL: u64 = 32 * 1024 * 1024;
+const DEFAULT_COALESCE_MAX_WAIT: Duration = Duration::from_millis(250);
 
 /// Validates persisted `SAMLOADR` checkpoint metadata against `checksum`,
 /// `existing_len`, and `source`, returning the typed checkpoint and required
 /// trailing output dictionary length if resumption is valid.
-pub fn validate_resume_checkpoint<S: ResumableStream>(
+pub(crate) fn validate_resume_checkpoint<S: Resumable>(
     meta_bytes: &[u8],
     checksum: [u8; 16],
     existing_len: u64,
     source: &S,
-) -> Option<(S::Checkpoint, usize)>
-where
-    S::Checkpoint: TryFrom<CheckpointState>,
-{
+) -> Option<(S::Checkpoint, usize)> {
     let target_size = source.output_size();
     let meta = CheckpointMeta::from_bytes(meta_bytes, checksum, target_size)?;
     let cp = S::Checkpoint::try_from(meta.state).ok()?;
@@ -45,25 +48,94 @@ where
         .then_some((cp, dict_len))
 }
 
-/// Tuning parameters for [`write_resumable_stream`].
+/// Tuning parameters for [`transfer_resumable`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub struct TransferConfig {
-    /// Maximum in-memory write coalescing buffer size in bytes.
+    /// Maximum in-memory write coalescing buffer size in bytes (default: 2 MiB).
     pub write_buf_size: usize,
-    /// Minimum output byte interval between periodic checkpoints.
+    /// Minimum output byte interval between periodic checkpoints (default: 32 MiB).
     pub checkpoint_interval: u64,
-    /// Maximum elapsed milliseconds before flushing buffered writes.
-    pub coalesce_max_wait_ms: f64,
-    /// Optional maximum elapsed milliseconds before persisting an available checkpoint.
-    pub checkpoint_max_wait_ms: Option<f64>,
+    /// Maximum elapsed time before flushing buffered writes (default: 250 ms).
+    pub coalesce_max_wait: Duration,
+    /// Optional maximum elapsed time before persisting an available checkpoint (default: `None`).
+    pub checkpoint_max_wait: Option<Duration>,
 }
 
-/// Destination sink for [`write_resumable_stream`].
-pub trait PartSink: MaybeSend {
-    /// Current monotonic or wall-clock timestamp in milliseconds.
-    fn now_ms(&self) -> f64;
+impl Default for TransferConfig {
+    fn default() -> Self {
+        Self {
+            write_buf_size: DEFAULT_WRITE_BUF_SIZE,
+            checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL,
+            coalesce_max_wait: DEFAULT_COALESCE_MAX_WAIT,
+            checkpoint_max_wait: None,
+        }
+    }
+}
 
-    /// Writes `data` at `offset` in the partial output file.
+impl TransferConfig {
+    /// Sets the maximum in-memory write coalescing buffer size in bytes.
+    pub const fn with_write_buf_size(mut self, bytes: usize) -> Self {
+        self.write_buf_size = bytes;
+        self
+    }
+
+    /// Sets the minimum output byte interval between periodic checkpoints.
+    pub const fn with_checkpoint_interval(mut self, bytes: u64) -> Self {
+        self.checkpoint_interval = bytes;
+        self
+    }
+
+    /// Sets the maximum elapsed time before flushing buffered writes.
+    pub const fn with_coalesce_max_wait(mut self, wait: Duration) -> Self {
+        self.coalesce_max_wait = wait;
+        self
+    }
+
+    /// Sets the optional maximum elapsed time before persisting an available checkpoint.
+    pub const fn with_checkpoint_max_wait(mut self, wait: Option<Duration>) -> Self {
+        self.checkpoint_max_wait = wait;
+        self
+    }
+}
+
+/// Status reported once resume validation completes and streaming is about to begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransferStart {
+    /// Starting a fresh download (no prior partial state).
+    Fresh,
+    /// Prior partial data or checkpoint metadata was incompatible/corrupt and was cleared.
+    Restarted,
+    /// Resuming from a validated mid-stream checkpoint.
+    Resumed {
+        /// Bytes already persisted in the destination output.
+        output_offset: u64,
+        /// Consumed bytes in the underlying source stream at the resume point.
+        source_offset: u64,
+    },
+}
+
+/// Destination sink for [`transfer_resumable`].
+pub trait PartSink: MaybeSend {
+    /// Existing byte length of the partial output, or `0` if empty or new.
+    fn existing_len(&mut self) -> impl Future<Output = io::Result<u64>> + MaybeSend;
+
+    /// Reads up to `buf.len()` bytes starting at `offset` (used to load Deflate
+    /// resume dictionaries when required).
+    fn read_at(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> impl Future<Output = io::Result<usize>> + MaybeSend;
+
+    /// Truncates (or clears) the partial output to `len` bytes.
+    fn truncate(&mut self, len: u64) -> impl Future<Output = io::Result<()>> + MaybeSend;
+
+    /// Reads any persisted `SAMLOADR` checkpoint sidecar bytes, if present.
+    fn read_checkpoint(&mut self) -> impl Future<Output = io::Result<Option<Vec<u8>>>> + MaybeSend;
+
+    /// Writes `data` at `offset` in the partial output.
     fn write(
         &mut self,
         offset: u64,
@@ -75,10 +147,18 @@ pub trait PartSink: MaybeSend {
         &mut self,
         meta_bytes: &[u8],
     ) -> impl Future<Output = io::Result<()>> + MaybeSend;
+
+    /// Removes any stale checkpoint sidecar when restarting from scratch.
+    fn clear_checkpoint(&mut self) -> impl Future<Output = io::Result<()>> + MaybeSend;
+
+    /// Called once after resume validation/truncation succeeds and before opening
+    /// or resuming the stream.
+    fn on_start(&mut self, _start: TransferStart) {}
 }
 
-/// Failure returned by [`write_resumable_stream`].
+/// Failure returned by [`transfer_resumable`].
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransferError {
     /// Transfer was interrupted by the caller's cancellation future.
     Cancelled,
@@ -110,10 +190,6 @@ impl From<io::Error> for TransferError {
     }
 }
 
-fn elapsed_at_least(now_ms: f64, last_ms: f64, threshold_ms: f64) -> bool {
-    now_ms < last_ms || (now_ms - last_ms) >= threshold_ms
-}
-
 async fn flush_buf<S: PartSink>(
     sink: &mut S,
     buf: &[u8],
@@ -130,16 +206,29 @@ async fn flush_buf<S: PartSink>(
     Ok(())
 }
 
-/// Streams `reader` into `sink` starting at `start_pos`, coalescing writes,
-/// persisting periodic `SAMLOADR` checkpoints, and validating exact `target_size`.
-pub async fn write_resumable_stream<R, S, C>(
+async fn is_cancelled<C: Future<Output = ()>>(mut cancel: Pin<&mut C>) -> bool {
+    poll_fn(|cx| Poll::Ready(cancel.as_mut().poll(cx).is_ready())).await
+}
+
+async fn select_cancellable<T, F, C>(cancel: Pin<&mut C>, fut: F) -> Result<T, TransferError>
+where
+    F: Future<Output = io::Result<T>>,
+    C: Future<Output = ()>,
+{
+    match select(cancel, pin!(fut)).await {
+        Either::Left(((), _)) => Err(TransferError::Cancelled),
+        Either::Right((res, _)) => Ok(res?),
+    }
+}
+
+async fn write_resumable_stream<R, S, C>(
     mut reader: R,
     sink: &mut S,
     start_pos: u64,
     target_size: u64,
     checksum: [u8; 16],
     config: &TransferConfig,
-    cancel: C,
+    mut cancel: Pin<&mut C>,
 ) -> Result<(), TransferError>
 where
     R: ResumableAsyncRead,
@@ -157,15 +246,13 @@ where
     let mut last_persisted_offset = start_pos;
     let mut latest_cp: Option<R::Checkpoint> = None;
     let min_delta = config.checkpoint_interval.max(1);
-    let mut last_flush_ms = sink.now_ms();
-    let mut last_checkpoint_ms = last_flush_ms;
+    let mut last_flush = Clock::now();
+    let mut last_checkpoint = last_flush;
 
     enum ReadStep {
         Cancelled,
         Data(io::Result<usize>),
     }
-
-    let mut cancel = pin!(cancel);
 
     let (is_cancelled, read_err): (bool, Option<io::Error>) = loop {
         let step = match select(cancel.as_mut(), pin!(reader.read(&mut buf[filled..]))).await {
@@ -205,12 +292,11 @@ where
                     latest_cp = Some(cp);
                 }
 
-                let now = sink.now_ms();
                 let cp_due = latest_cp.take_if(|cp| {
                     cp.output_offset() >= last_persisted_offset.saturating_add(min_delta)
-                        || config.checkpoint_max_wait_ms.is_some_and(|max_wait| {
-                            elapsed_at_least(now, last_checkpoint_ms, max_wait)
-                        })
+                        || config
+                            .checkpoint_max_wait
+                            .is_some_and(|max_wait| last_checkpoint.elapsed_at_least(max_wait))
                 });
 
                 if let Some(cp) = cp_due {
@@ -224,14 +310,14 @@ where
                     .to_bytes();
                     sink.save_checkpoint(&meta_bytes).await?;
                     last_persisted_offset = cp_offset;
-                    let done_ms = sink.now_ms();
-                    last_flush_ms = done_ms;
-                    last_checkpoint_ms = done_ms;
+                    let done = Clock::now();
+                    last_flush = done;
+                    last_checkpoint = done;
                 } else if filled == buf.len()
-                    || elapsed_at_least(now, last_flush_ms, config.coalesce_max_wait_ms)
+                    || last_flush.elapsed_at_least(config.coalesce_max_wait)
                 {
                     flush_buf(sink, &buf, &mut filled, &mut write_pos).await?;
-                    last_flush_ms = sink.now_ms();
+                    last_flush = Clock::now();
                 }
             }
             ReadStep::Data(Err(e)) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -267,41 +353,174 @@ where
     }
 }
 
+/// Transfers a [`Resumable`] source to `sink`, automatically handling checkpoint
+/// validation, dictionary loading, stream opening/resumption, write coalescing,
+/// periodic checkpoint persistence, and exact `output_size` validation.
+pub async fn transfer_resumable<S, K, C>(
+    source: &S,
+    sink: &mut K,
+    checksum: [u8; 16],
+    config: &TransferConfig,
+    cancel: C,
+) -> Result<(), TransferError>
+where
+    S: Resumable,
+    K: PartSink,
+    C: Future<Output = ()>,
+{
+    let mut cancel = pin!(cancel);
+    let target_size = source.output_size();
+    let existing_len = sink.existing_len().await?;
+    let meta_bytes = sink.read_checkpoint().await?;
+    let valid_resume = meta_bytes
+        .as_deref()
+        .and_then(|b| validate_resume_checkpoint(b, checksum, existing_len, source));
+
+    if let Some((cp, dict_len)) = valid_resume {
+        let start_pos = cp.output_offset();
+        if existing_len > start_pos {
+            sink.truncate(start_pos).await?;
+        }
+
+        let mut dict = vec![0u8; dict_len];
+        if dict_len > 0 {
+            let dict_start = start_pos - dict_len as u64;
+            let mut filled = 0;
+            while filled < dict_len {
+                match sink
+                    .read_at(dict_start + filled as u64, &mut dict[filled..])
+                    .await
+                {
+                    Ok(0) => {
+                        return Err(TransferError::Io(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "short resume dictionary read: expected {dict_len} bytes, got {filled}"
+                            ),
+                        )));
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+
+        if is_cancelled(cancel.as_mut()).await {
+            return Err(TransferError::Cancelled);
+        }
+
+        sink.on_start(TransferStart::Resumed {
+            output_offset: start_pos,
+            source_offset: cp.source_offset(),
+        });
+
+        let reader = select_cancellable(cancel.as_mut(), source.resume(&cp, &dict)).await?;
+        drop(dict);
+        write_resumable_stream(
+            reader,
+            sink,
+            start_pos,
+            target_size,
+            checksum,
+            config,
+            cancel,
+        )
+        .await
+    } else {
+        let had_prior_state = existing_len > 0 || meta_bytes.is_some();
+        if had_prior_state {
+            sink.clear_checkpoint().await?;
+            if existing_len > 0 {
+                sink.truncate(0).await?;
+            }
+        }
+
+        if is_cancelled(cancel.as_mut()).await {
+            return Err(TransferError::Cancelled);
+        }
+
+        sink.on_start(if had_prior_state {
+            TransferStart::Restarted
+        } else {
+            TransferStart::Fresh
+        });
+
+        let reader = select_cancellable(cancel.as_mut(), source.open_resumable()).await?;
+        write_resumable_stream(reader, sink, 0, target_size, checksum, config, cancel).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stream::{DataStream, OffsetCheckpoint};
+    use crate::data::DataSource;
+    use crate::resumable::OffsetCheckpoint;
+    use crate::resumable::sealed::ResumableInternal;
     use futures::channel::oneshot;
     use futures::executor::block_on;
     use futures::io::AsyncRead;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::task::{Context, Poll};
+    use std::task::Context;
 
     const CHECKSUM: [u8; 16] = [0x5A; 16];
 
     struct MemSink {
-        now_ms: Arc<AtomicU64>,
         data: Vec<u8>,
+        checkpoint: Option<Vec<u8>>,
         writes: usize,
-        checkpoints: Vec<Vec<u8>>,
+        saved_checkpoints: Vec<Vec<u8>>,
+        starts: Vec<TransferStart>,
+        max_read_chunk: Option<usize>,
+        inject_eintr_reads: usize,
+        force_short_read: bool,
     }
 
     impl MemSink {
         fn new() -> Self {
             Self {
-                now_ms: Arc::new(AtomicU64::new(0)),
                 data: Vec::new(),
+                checkpoint: None,
                 writes: 0,
-                checkpoints: Vec::new(),
+                saved_checkpoints: Vec::new(),
+                starts: Vec::new(),
+                max_read_chunk: None,
+                inject_eintr_reads: 0,
+                force_short_read: false,
             }
         }
     }
 
     impl PartSink for MemSink {
-        fn now_ms(&self) -> f64 {
-            self.now_ms.load(Ordering::Relaxed) as f64
+        async fn existing_len(&mut self) -> io::Result<u64> {
+            Ok(self.data.len() as u64)
+        }
+
+        async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+            if self.inject_eintr_reads > 0 {
+                self.inject_eintr_reads -= 1;
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+            }
+            if self.force_short_read {
+                return Ok(0);
+            }
+            let start = offset as usize;
+            if start >= self.data.len() {
+                return Ok(0);
+            }
+            let avail = self.data.len() - start;
+            let limit = self.max_read_chunk.unwrap_or(buf.len());
+            let n = buf.len().min(avail).min(limit);
+            buf[..n].copy_from_slice(&self.data[start..start + n]);
+            Ok(n)
+        }
+
+        async fn truncate(&mut self, len: u64) -> io::Result<()> {
+            self.data.truncate(len as usize);
+            Ok(())
+        }
+
+        async fn read_checkpoint(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Ok(self.checkpoint.clone())
         }
 
         async fn write(&mut self, offset: u64, chunk: &[u8]) -> io::Result<()> {
@@ -315,8 +534,19 @@ mod tests {
         }
 
         async fn save_checkpoint(&mut self, meta_bytes: &[u8]) -> io::Result<()> {
-            self.checkpoints.push(meta_bytes.to_vec());
+            let bytes = meta_bytes.to_vec();
+            self.checkpoint = Some(bytes.clone());
+            self.saved_checkpoints.push(bytes);
             Ok(())
+        }
+
+        async fn clear_checkpoint(&mut self) -> io::Result<()> {
+            self.checkpoint = None;
+            Ok(())
+        }
+
+        fn on_start(&mut self, start: TransferStart) {
+            self.starts.push(start);
         }
     }
 
@@ -325,7 +555,6 @@ mod tests {
         idx: usize,
         pos: u64,
         target: u64,
-        clock: Option<(Arc<AtomicU64>, u64)>,
     }
 
     impl AsyncRead for ScriptedReader {
@@ -334,9 +563,6 @@ mod tests {
             _cx: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            if let Some((ref clk, step_ms)) = self.clock {
-                clk.fetch_add(step_ms, Ordering::Relaxed);
-            }
             if self.idx >= self.steps.len() {
                 return Poll::Pending;
             }
@@ -362,10 +588,63 @@ mod tests {
         }
     }
 
+    struct ScriptedSource {
+        target: u64,
+        steps: Vec<io::Result<Vec<u8>>>,
+        hang_open: bool,
+    }
+
+    impl ResumableInternal for ScriptedSource {
+        type Checkpoint = OffsetCheckpoint;
+
+        fn resume_dict_len(&self, cp: &OffsetCheckpoint) -> Option<usize> {
+            (cp.source_offset() > 0 && cp.output_offset() < self.target).then_some(0)
+        }
+
+        async fn open_resumable(
+            &self,
+        ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
+            if self.hang_open {
+                std::future::pending::<()>().await;
+            }
+            Ok(ScriptedReader {
+                steps: self
+                    .steps
+                    .iter()
+                    .map(|s| match s {
+                        Ok(v) => Ok(v.clone()),
+                        Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+                    })
+                    .collect(),
+                idx: 0,
+                pos: 0,
+                target: self.target,
+            })
+        }
+
+        async fn resume<'a>(
+            &'a self,
+            _cp: &OffsetCheckpoint,
+            _dict: &[u8],
+        ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint> + use<'a>> {
+            self.open_resumable().await
+        }
+    }
+
+    impl Resumable for ScriptedSource {
+        fn output_size(&self) -> u64 {
+            self.target
+        }
+
+        fn source_size(&self) -> u64 {
+            self.target
+        }
+    }
+
     #[test]
     fn test_validate_resume_checkpoint_and_coalescing() {
         let payload: Vec<u8> = (0..64_000).map(|i| (i * 13) as u8).collect();
-        let stream = DataStream::new(payload.as_slice());
+        let source = payload.as_slice();
 
         let cp = OffsetCheckpoint::new(16_384);
         let meta = CheckpointMeta {
@@ -376,19 +655,20 @@ mod tests {
         .to_bytes();
 
         assert_eq!(
-            validate_resume_checkpoint(&meta, CHECKSUM, 20_000, &stream),
+            validate_resume_checkpoint(&meta, CHECKSUM, 20_000, &source),
             Some((cp, 0))
         );
         assert_eq!(
-            validate_resume_checkpoint(&meta, CHECKSUM, 16_000, &stream),
+            validate_resume_checkpoint(&meta, CHECKSUM, 16_000, &source),
             None
         );
         assert_eq!(
-            validate_resume_checkpoint(&meta, [0x99; 16], 20_000, &stream),
+            validate_resume_checkpoint(&meta, [0x99; 16], 20_000, &source),
             None
         );
 
-        let reader = ScriptedReader {
+        let scripted = ScriptedSource {
+            target: payload.len() as u64,
             steps: vec![
                 Ok(payload[..16_000].to_vec()),
                 Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")),
@@ -396,33 +676,30 @@ mod tests {
                 Ok(payload[40_000..].to_vec()),
                 Ok(Vec::new()),
             ],
-            idx: 0,
-            pos: 0,
-            target: payload.len() as u64,
-            clock: None,
+            hang_open: false,
         };
         let mut sink = MemSink::new();
         let cfg = TransferConfig {
             write_buf_size: 128 * 1024,
             checkpoint_interval: 32 * 1024,
-            coalesce_max_wait_ms: 250.0,
-            checkpoint_max_wait_ms: None,
+            coalesce_max_wait: Duration::from_secs(60),
+            checkpoint_max_wait: None,
         };
-        block_on(write_resumable_stream(
-            reader,
+        block_on(transfer_resumable(
+            &scripted,
             &mut sink,
-            0,
-            payload.len() as u64,
             CHECKSUM,
             &cfg,
             futures::future::pending(),
         ))
         .unwrap();
 
+        assert_eq!(sink.starts, [TransferStart::Fresh]);
         assert_eq!(sink.data, payload);
-        assert_eq!(sink.checkpoints.len(), 1);
+        assert_eq!(sink.writes, 2);
+        assert_eq!(sink.saved_checkpoints.len(), 1);
         let parsed =
-            CheckpointMeta::from_bytes(&sink.checkpoints[0], CHECKSUM, payload.len() as u64)
+            CheckpointMeta::from_bytes(&sink.saved_checkpoints[0], CHECKSUM, payload.len() as u64)
                 .unwrap();
         assert_eq!(
             parsed.state,
@@ -433,38 +710,55 @@ mod tests {
     #[test]
     fn test_time_based_checkpoint_cancel_and_invalid_data() {
         let mut sink = MemSink::new();
-        let reader = ScriptedReader {
+        let source = ScriptedSource {
+            target: 3072,
             steps: vec![
                 Ok(vec![1; 1024]),
                 Ok(vec![2; 1024]),
                 Ok(vec![3; 1024]),
                 Ok(Vec::new()),
             ],
-            idx: 0,
-            pos: 0,
-            target: 3072,
-            clock: Some((Arc::clone(&sink.now_ms), 600)),
+            hang_open: false,
         };
         let cfg = TransferConfig {
             write_buf_size: 64 * 1024,
             checkpoint_interval: 10 * 1024 * 1024,
-            coalesce_max_wait_ms: 250.0,
-            checkpoint_max_wait_ms: Some(1_000.0),
+            coalesce_max_wait: Duration::from_secs(60),
+            checkpoint_max_wait: Some(Duration::ZERO),
         };
-        block_on(write_resumable_stream(
-            reader,
+        block_on(transfer_resumable(
+            &source,
             &mut sink,
-            0,
-            3072,
             CHECKSUM,
             &cfg,
             futures::future::pending(),
         ))
         .unwrap();
         assert_eq!(sink.data.len(), 3072);
-        assert!(!sink.checkpoints.is_empty());
+        assert!(!sink.saved_checkpoints.is_empty());
 
-        // Cancel saves latest checkpoint
+        // Cancel during open_resumable returns TransferError::Cancelled before reading
+        let mut open_cancel_sink = MemSink::new();
+        let (open_tx, open_rx) = oneshot::channel::<()>();
+        let _ = open_tx.send(());
+        let err = block_on(transfer_resumable(
+            &ScriptedSource {
+                target: 4096,
+                steps: Vec::new(),
+                hang_open: true,
+            },
+            &mut open_cancel_sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            async move {
+                let _ = open_rx.await;
+            },
+        ))
+        .unwrap_err();
+        assert!(matches!(err, TransferError::Cancelled));
+        assert!(open_cancel_sink.starts.is_empty());
+
+        // Cancel mid-stream saves latest checkpoint
         let (tx, rx) = oneshot::channel::<()>();
         let mut tx = Some(tx);
         struct CancelAfterFirst {
@@ -496,48 +790,276 @@ mod tests {
             }
         }
         let mut cancel_sink = MemSink::new();
+        let reader = CancelAfterFirst {
+            tx: tx.take(),
+            pos: 0,
+        };
+        let mut cancel = pin!(async move {
+            let _ = rx.await;
+        });
+        let default_cfg = TransferConfig::default();
         let err = block_on(write_resumable_stream(
-            CancelAfterFirst {
-                tx: tx.take(),
-                pos: 0,
-            },
+            reader,
             &mut cancel_sink,
             0,
             4096,
             CHECKSUM,
-            &cfg,
-            async move {
-                let _ = rx.await;
-            },
+            &default_cfg,
+            cancel.as_mut(),
         ))
         .unwrap_err();
         assert!(matches!(err, TransferError::Cancelled));
-        assert_eq!(cancel_sink.checkpoints.len(), 1);
+        assert_eq!(cancel_sink.saved_checkpoints.len(), 1);
         assert_eq!(cancel_sink.data, vec![0xAA; 1024]);
 
         // InvalidData does NOT persist checkpoint
-        let bad_reader = ScriptedReader {
+        let bad_source = ScriptedSource {
+            target: 4096,
             steps: vec![
                 Ok(vec![0xBB; 1024]),
                 Err(io::Error::new(io::ErrorKind::InvalidData, "bad crc")),
             ],
-            idx: 0,
-            pos: 0,
-            target: 4096,
-            clock: None,
+            hang_open: false,
         };
         let mut bad_sink = MemSink::new();
-        let err = block_on(write_resumable_stream(
-            bad_reader,
+        let err = block_on(transfer_resumable(
+            &bad_source,
             &mut bad_sink,
-            0,
-            4096,
             CHECKSUM,
-            &cfg,
+            &default_cfg,
             futures::future::pending(),
         ))
         .unwrap_err();
         assert!(matches!(err, TransferError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData));
-        assert!(bad_sink.checkpoints.is_empty());
+        assert!(bad_sink.saved_checkpoints.is_empty());
+    }
+
+    #[test]
+    fn test_transfer_resumable_dict_loading_truncation_and_restart() {
+        struct DictSource {
+            data: Vec<u8>,
+            dict_len: usize,
+        }
+
+        impl ResumableInternal for DictSource {
+            type Checkpoint = OffsetCheckpoint;
+
+            fn resume_dict_len(&self, cp: &OffsetCheckpoint) -> Option<usize> {
+                self.data.resume_dict_len(cp).map(|_| self.dict_len)
+            }
+
+            async fn open_resumable(
+                &self,
+            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
+                self.data.open_resumable().await
+            }
+
+            async fn resume<'a>(
+                &'a self,
+                cp: &OffsetCheckpoint,
+                dict: &[u8],
+            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint> + use<'a>>
+            {
+                assert_eq!(
+                    dict,
+                    &self.data
+                        [cp.output_offset() as usize - dict.len()..cp.output_offset() as usize]
+                );
+                self.data.resume(cp, dict).await
+            }
+        }
+
+        impl Resumable for DictSource {
+            fn output_size(&self) -> u64 {
+                self.data.size()
+            }
+
+            fn source_size(&self) -> u64 {
+                self.data.size()
+            }
+        }
+
+        let payload: Vec<u8> = (0..8192).map(|i| ((i * 17) ^ (i >> 3)) as u8).collect();
+        let src = DictSource {
+            data: payload.clone(),
+            dict_len: 512,
+        };
+        let cp = OffsetCheckpoint::new(4096);
+        let meta = CheckpointMeta {
+            checksum: CHECKSUM,
+            target_size: payload.len() as u64,
+            state: CheckpointState::Offset(cp),
+        }
+        .to_bytes();
+
+        // 1. Valid resume truncates trailing uncommitted tail, retries Interrupted,
+        // and loops on short read_at chunks.
+        let mut sink = MemSink::new();
+        sink.data = [&payload[..4096], b"uncommitted-tail"].concat();
+        sink.checkpoint = Some(meta.clone());
+        sink.max_read_chunk = Some(100);
+        sink.inject_eintr_reads = 2;
+
+        block_on(transfer_resumable(
+            &src,
+            &mut sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            futures::future::pending(),
+        ))
+        .unwrap();
+        assert_eq!(
+            sink.starts,
+            [TransferStart::Resumed {
+                output_offset: 4096,
+                source_offset: 4096,
+            }]
+        );
+        assert_eq!(sink.data, payload);
+
+        // 2. Unexpected EOF while reading resume dictionary fails with UnexpectedEof.
+        let mut short_sink = MemSink::new();
+        short_sink.data = payload[..4096].to_vec();
+        short_sink.checkpoint = Some(meta.clone());
+        short_sink.force_short_read = true;
+        let err = block_on(transfer_resumable(
+            &src,
+            &mut short_sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            futures::future::pending(),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(err, TransferError::Io(ref e) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+
+        // 3. Invalid dict_len > output_offset safely clears checkpoint, truncates, and restarts.
+        let bad_src = DictSource {
+            data: payload.clone(),
+            dict_len: 8192,
+        };
+        let mut restart_sink = MemSink::new();
+        restart_sink.data = payload[..4096].to_vec();
+        restart_sink.checkpoint = Some(meta);
+
+        block_on(transfer_resumable(
+            &bad_src,
+            &mut restart_sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            futures::future::pending(),
+        ))
+        .unwrap();
+        assert_eq!(restart_sink.starts, [TransferStart::Restarted]);
+        assert_eq!(restart_sink.data, payload);
+
+        // 4. Truncated partial data (< checkpoint offset) also clears state and restarts.
+        let mut truncated_sink = MemSink::new();
+        truncated_sink.data = payload[..1024].to_vec();
+        truncated_sink.checkpoint = Some(
+            CheckpointMeta {
+                checksum: CHECKSUM,
+                target_size: payload.len() as u64,
+                state: CheckpointState::Offset(cp),
+            }
+            .to_bytes(),
+        );
+        block_on(transfer_resumable(
+            &src,
+            &mut truncated_sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            futures::future::pending(),
+        ))
+        .unwrap();
+        assert_eq!(truncated_sink.starts, [TransferStart::Restarted]);
+        assert_eq!(truncated_sink.data, payload);
+
+        // 5. 0-byte source completes cleanly.
+        let mut empty_sink = MemSink::new();
+        block_on(transfer_resumable(
+            &Vec::<u8>::new(),
+            &mut empty_sink,
+            CHECKSUM,
+            &TransferConfig::default(),
+            futures::future::pending(),
+        ))
+        .unwrap();
+        assert_eq!(empty_sink.starts, [TransferStart::Fresh]);
+        assert!(empty_sink.data.is_empty());
+
+        // 6. Stream exceeding declared output_size fails fast with InvalidData without polling further.
+        struct OverflowSource;
+        struct OverflowReader {
+            step: usize,
+        }
+        impl AsyncRead for OverflowReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut [u8],
+            ) -> Poll<io::Result<usize>> {
+                match self.step {
+                    0 | 1 => {
+                        self.step += 1;
+                        let n = 1024.min(buf.len());
+                        buf[..n].fill(0xAA);
+                        Poll::Ready(Ok(n))
+                    }
+                    2 => {
+                        self.step += 1;
+                        let n = 1024.min(buf.len());
+                        buf[..n].fill(0xBB);
+                        Poll::Ready(Ok(n))
+                    }
+                    _ => panic!("overflow reader must not be polled after exceeding target_size"),
+                }
+            }
+        }
+        impl ResumableAsyncRead for OverflowReader {
+            type Checkpoint = OffsetCheckpoint;
+            fn checkpoint(&self) -> Option<OffsetCheckpoint> {
+                None
+            }
+        }
+        impl ResumableInternal for OverflowSource {
+            type Checkpoint = OffsetCheckpoint;
+            fn resume_dict_len(&self, _cp: &OffsetCheckpoint) -> Option<usize> {
+                None
+            }
+            async fn open_resumable(
+                &self,
+            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
+                Ok(OverflowReader { step: 0 })
+            }
+            async fn resume<'a>(
+                &'a self,
+                _cp: &OffsetCheckpoint,
+                _dict: &[u8],
+            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint> + use<'a>>
+            {
+                self.open_resumable().await
+            }
+        }
+        impl Resumable for OverflowSource {
+            fn output_size(&self) -> u64 {
+                2048
+            }
+            fn source_size(&self) -> u64 {
+                2048
+            }
+        }
+
+        let mut overflow_sink = MemSink::new();
+        let err = block_on(transfer_resumable(
+            &OverflowSource,
+            &mut overflow_sink,
+            CHECKSUM,
+            &TransferConfig::default().with_write_buf_size(4096),
+            futures::future::pending(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, TransferError::Io(ref e) if e.kind() == io::ErrorKind::InvalidData));
     }
 }

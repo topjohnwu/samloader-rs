@@ -16,18 +16,14 @@
 //! and coalesced blocking disk writing.
 
 use samloader_fus::{
-    Checkpoint, CheckpointState, PartSink, ResumableAsyncRead, ResumableStream, TransferConfig,
-    TransferError, validate_resume_checkpoint, write_resumable_stream,
+    PartSink, Resumable, TransferConfig, TransferError, TransferStart, transfer_resumable,
 };
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 use tokio::sync::watch;
 
 const CHECKPOINT_INTERVAL: u64 = 32 * 1024 * 1024;
-const WRITE_BUF_SIZE: usize = 2 * 1024 * 1024;
-const COALESCE_MAX_WAIT_MS: f64 = 250.0;
 
 fn append_ext(path: &Path, ext: &str) -> PathBuf {
     let mut s = path.as_os_str().to_owned();
@@ -105,39 +101,28 @@ fn cancelled_error() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "download interrupted")
 }
 
-/// Resume state resolved when opening a [`PartFile`].
-pub(crate) enum ResumeState<C: Checkpoint> {
-    Fresh,
-    Restarted,
-    Resumed { checkpoint: C, dict: Vec<u8> },
+/// Progress callback interface notified once [`PartFile::transfer_from`]
+/// resolves start state and as coalesced writes hit disk.
+pub(crate) trait PartObserver: Send {
+    fn on_start(&mut self, _start: TransferStart) {}
+    fn on_written(&mut self, _bytes: u64) {}
 }
 
+impl PartObserver for () {}
+
 /// An open sequential `.part` file paired with a `.part.meta` checkpoint sidecar,
-/// prepared to receive a [`ResumableAsyncRead`] and atomically rename on completion.
+/// prepared to receive a [`Resumable`] transfer and atomically rename on completion.
 pub(crate) struct PartFile {
     file: File,
     part_path: PathBuf,
     meta_path: PathBuf,
     final_path: PathBuf,
-    checksum: [u8; 16],
-    start_pos: u64,
-    target_size: u64,
 }
 
 impl PartFile {
-    /// Opens or creates `<final_path>.part`, validates any persisted `SAMLOADR` v5
-    /// sidecar checkpoint against `source`, and loads any required decompression dictionary.
-    pub(crate) fn open<S>(
-        final_path: PathBuf,
-        checksum: [u8; 16],
-        source: &S,
-        force: bool,
-    ) -> io::Result<(Self, ResumeState<S::Checkpoint>)>
-    where
-        S: ResumableStream,
-        S::Checkpoint: TryFrom<CheckpointState>,
-    {
-        let target_size = source.output_size();
+    /// Opens or creates `<final_path>.part`, deleting prior `.part` and `.part.meta`
+    /// state when `force` is `true`.
+    pub(crate) fn open(final_path: PathBuf, force: bool) -> io::Result<Self> {
         let part_path = part_path_for(&final_path);
         let meta_path = meta_path_for(&part_path);
 
@@ -154,7 +139,7 @@ impl PartFile {
                 remove_meta_files(&meta_path);
             }
 
-            let mut file = OpenOptions::new()
+            let file = OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -162,113 +147,95 @@ impl PartFile {
                 .open(&part_path)
                 .map_err(|e| io_with_path(&part_path, "open", e))?;
 
-            let existing_len = file
-                .metadata()
-                .map_err(|e| io_with_path(&part_path, "stat", e))?
-                .len();
-
-            let mut resume = ResumeState::Fresh;
-            let mut start_pos = 0;
-
-            if !force {
-                let meta_bytes = std::fs::read(&meta_path).ok();
-                let valid_resume = meta_bytes
-                    .as_deref()
-                    .and_then(|b| validate_resume_checkpoint(b, checksum, existing_len, source));
-
-                if let Some((cp, dict_len)) = valid_resume {
-                    start_pos = cp.output_offset();
-                    if existing_len > start_pos {
-                        file.set_len(start_pos)
-                            .map_err(|e| io_with_path(&part_path, "truncate", e))?;
-                    }
-                    let mut dict = vec![0u8; dict_len];
-                    file.seek(SeekFrom::Start(start_pos - dict_len as u64))
-                        .map_err(|e| io_with_path(&part_path, "seek", e))?;
-                    if dict_len > 0 {
-                        file.read_exact(&mut dict).map_err(|e| {
-                            io_with_path(&part_path, "read resume dictionary from", e)
-                        })?;
-                    }
-                    resume = ResumeState::Resumed {
-                        checkpoint: cp,
-                        dict,
-                    };
-                } else {
-                    let had_prior_state = existing_len > 0 || meta_bytes.is_some();
-                    remove_meta_files(&meta_path);
-                    if existing_len > 0 {
-                        file.set_len(0)
-                            .map_err(|e| io_with_path(&part_path, "truncate", e))?;
-                    }
-                    if had_prior_state {
-                        resume = ResumeState::Restarted;
-                    }
-                }
-            }
-
-            let part = Self {
+            Ok(Self {
                 file,
                 part_path,
                 meta_path,
                 final_path,
-                checksum,
-                start_pos,
-                target_size,
-            };
-            Ok((part, resume))
+            })
         })
     }
 
-    /// Streams all remaining chunks from `reader` directly to disk inside
-    /// `block_in_place`, persisting periodic checkpoints and finalizing the file on EOF.
-    pub(crate) fn write_from<R>(
+    /// Streams `source` into this `.part` file using [`transfer_resumable`] inside
+    /// `block_in_place`, persisting periodic checkpoints and finalizing the file on completion.
+    pub(crate) fn transfer_from<S: Resumable, O: PartObserver>(
         self,
-        reader: R,
+        source: &S,
+        checksum: [u8; 16],
         cancel_rx: watch::Receiver<bool>,
-        on_written: impl Fn(u64) + Send,
-    ) -> io::Result<()>
-    where
-        R: ResumableAsyncRead,
-        R::Checkpoint: Into<CheckpointState>,
-    {
-        self.write_from_with_interval(reader, CHECKPOINT_INTERVAL, cancel_rx, on_written)
+        observer: &mut O,
+    ) -> io::Result<()> {
+        self.transfer_from_with_interval(source, checksum, CHECKPOINT_INTERVAL, cancel_rx, observer)
     }
 
-    fn write_from_with_interval<R>(
+    fn transfer_from_with_interval<S: Resumable, O: PartObserver>(
         self,
-        reader: R,
+        source: &S,
+        checksum: [u8; 16],
         checkpoint_interval: u64,
         mut cancel_rx: watch::Receiver<bool>,
-        on_written: impl Fn(u64) + Send,
-    ) -> io::Result<()>
-    where
-        R: ResumableAsyncRead,
-        R::Checkpoint: Into<CheckpointState>,
-    {
-        struct FilePartSink<'a, F> {
+        observer: &mut O,
+    ) -> io::Result<()> {
+        struct FilePartSink<'a, O> {
             file: File,
             part_path: &'a Path,
             meta_path: &'a Path,
-            started_at: Instant,
-            on_written: F,
+            observer: &'a mut O,
         }
 
-        impl<F: Fn(u64) + Send> PartSink for FilePartSink<'_, F> {
-            fn now_ms(&self) -> f64 {
-                self.started_at.elapsed().as_secs_f64() * 1000.0
+        impl<O: PartObserver> PartSink for FilePartSink<'_, O> {
+            async fn existing_len(&mut self) -> io::Result<u64> {
+                self.file
+                    .metadata()
+                    .map(|m| m.len())
+                    .map_err(|e| io_with_path(self.part_path, "stat", e))
             }
 
-            async fn write(&mut self, _offset: u64, data: &[u8]) -> io::Result<()> {
+            async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| io_with_path(self.part_path, "seek", e))?;
+                self.file
+                    .read(buf)
+                    .map_err(|e| io_with_path(self.part_path, "read resume dictionary from", e))
+            }
+
+            async fn truncate(&mut self, len: u64) -> io::Result<()> {
+                self.file
+                    .set_len(len)
+                    .map_err(|e| io_with_path(self.part_path, "truncate", e))
+            }
+
+            async fn read_checkpoint(&mut self) -> io::Result<Option<Vec<u8>>> {
+                match std::fs::read(self.meta_path) {
+                    Ok(bytes) => Ok(Some(bytes)),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(io_with_path(self.meta_path, "read checkpoint for", e)),
+                }
+            }
+
+            async fn write(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+                self.file
+                    .seek(SeekFrom::Start(offset))
+                    .map_err(|e| io_with_path(self.part_path, "seek", e))?;
                 self.file
                     .write_all(data)
                     .map_err(|e| io_with_path(self.part_path, "write", e))?;
-                (self.on_written)(data.len() as u64);
+                self.observer.on_written(data.len() as u64);
                 Ok(())
             }
 
             async fn save_checkpoint(&mut self, meta_bytes: &[u8]) -> io::Result<()> {
                 persist_checkpoint_bytes(&self.file, self.meta_path, meta_bytes)
+            }
+
+            async fn clear_checkpoint(&mut self) -> io::Result<()> {
+                remove_meta_files(self.meta_path);
+                Ok(())
+            }
+
+            fn on_start(&mut self, start: TransferStart) {
+                self.observer.on_start(start);
             }
         }
 
@@ -279,22 +246,14 @@ impl PartFile {
                 file: self.file,
                 part_path: &self.part_path,
                 meta_path: &self.meta_path,
-                started_at: Instant::now(),
-                on_written,
+                observer,
             };
-            let config = TransferConfig {
-                write_buf_size: WRITE_BUF_SIZE,
-                checkpoint_interval,
-                coalesce_max_wait_ms: COALESCE_MAX_WAIT_MS,
-                checkpoint_max_wait_ms: None,
-            };
+            let config = TransferConfig::default().with_checkpoint_interval(checkpoint_interval);
 
-            let res = handle.block_on(write_resumable_stream(
-                reader,
+            let res = handle.block_on(transfer_resumable(
+                source,
                 &mut sink,
-                self.start_pos,
-                self.target_size,
-                self.checksum,
+                checksum,
                 &config,
                 wait_cancelled(&mut cancel_rx),
             ));
@@ -308,6 +267,7 @@ impl PartFile {
                 ),
                 Err(TransferError::Cancelled) => Err(cancelled_error()),
                 Err(TransferError::Io(e)) => Err(e),
+                Err(e) => Err(io::Error::other(e)),
             }
         })
     }
@@ -316,14 +276,13 @@ impl PartFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use samloader_fus::DataSource;
     use samloader_fus::futures::io::AsyncRead;
-    use samloader_fus::{CheckpointMeta, DataSource, DataStream, OffsetCheckpoint};
     use std::ops::RangeBounds;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
-    use std::time::Duration;
 
     const TEST_CHECKSUM: [u8; 16] = [0x42; 16];
 
@@ -346,6 +305,24 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[derive(Default)]
+    struct TestObserver {
+        starts: Vec<TransferStart>,
+        write_calls: u64,
+        written_bytes: u64,
+    }
+
+    impl PartObserver for TestObserver {
+        fn on_start(&mut self, start: TransferStart) {
+            self.starts.push(start);
+        }
+
+        fn on_written(&mut self, bytes: u64) {
+            self.write_calls += 1;
+            self.written_bytes += bytes;
         }
     }
 
@@ -428,18 +405,17 @@ mod tests {
             let never_cancel = || watch::channel(false).1;
 
             // 1. First attempt fails after 64 KiB, leaving a valid checkpoint in .part
-            let flaky = DataStream::new(ChunkedFailSource {
+            let flaky = ChunkedFailSource {
                 data: payload.clone(),
                 fail_after: Some(64 * 1024),
-            });
-            let (part, resume) =
-                PartFile::open(final_path.clone(), checksum, &flaky, false).unwrap();
-            assert!(matches!(resume, ResumeState::Fresh));
-            let reader = flaky.open().await.unwrap();
+            };
+            let part = PartFile::open(final_path.clone(), false).unwrap();
+            let mut obs = TestObserver::default();
             let err = part
-                .write_from_with_interval(reader, 16 * 1024, never_cancel(), |_| {})
+                .transfer_from_with_interval(&flaky, checksum, 16 * 1024, never_cancel(), &mut obs)
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+            assert_eq!(obs.starts, [TransferStart::Fresh]);
             assert!(!final_path.exists());
             let part_path = part_path_for(&final_path);
             let meta_path = meta_path_for(&part_path);
@@ -456,34 +432,26 @@ mod tests {
                 .unwrap();
 
             // 2. Second attempt resumes from persisted checkpoint and finalizes cleanly
-            let healthy = DataStream::new(ChunkedFailSource {
+            let healthy = ChunkedFailSource {
                 data: payload.clone(),
                 fail_after: None,
-            });
-            let (part, resume) =
-                PartFile::open(final_path.clone(), checksum, &healthy, false).unwrap();
-            let (cp, dict) = match resume {
-                ResumeState::Resumed { checkpoint, dict } => (checkpoint, dict),
-                _ => panic!("expected Resumed state"),
             };
-            assert!(cp.output_offset() >= 16 * 1024 && cp.output_offset() <= 64 * 1024);
-            assert!(dict.is_empty());
-            assert_eq!(
-                std::fs::metadata(&part_path).unwrap().len(),
-                cp.output_offset()
-            );
-
-            let written = Arc::new(AtomicU64::new(0));
-            let written_cb = Arc::clone(&written);
-            let reader = healthy.resume(&cp, &dict).await.unwrap();
-            part.write_from_with_interval(reader, 16 * 1024, never_cancel(), move |n| {
-                written_cb.fetch_add(n, Ordering::Relaxed);
-            })
+            let part = PartFile::open(final_path.clone(), false).unwrap();
+            let mut obs = TestObserver::default();
+            part.transfer_from_with_interval(
+                &healthy,
+                checksum,
+                16 * 1024,
+                never_cancel(),
+                &mut obs,
+            )
             .unwrap();
-            assert_eq!(
-                cp.output_offset() + written.load(Ordering::Relaxed),
-                payload.len() as u64
-            );
+            let resumed_offset = match obs.starts.as_slice() {
+                [TransferStart::Resumed { output_offset, .. }] => *output_offset,
+                other => panic!("expected Resumed state, got {other:?}"),
+            };
+            assert!((16 * 1024..=64 * 1024).contains(&resumed_offset));
+            assert_eq!(resumed_offset + obs.written_bytes, payload.len() as u64);
             assert!(!part_path.exists());
             assert!(!meta_path.exists());
             assert_eq!(std::fs::read(&final_path).unwrap(), payload);
@@ -492,58 +460,71 @@ mod tests {
             let corrupt_target = dir.0.join("corrupt.bin");
             std::fs::write(&corrupt_target, b"existing good file").unwrap();
             std::fs::write(part_path_for(&corrupt_target), b"corrupt data").unwrap();
-            let (_, resume) =
-                PartFile::open(corrupt_target.clone(), checksum, &healthy, false).unwrap();
-            assert!(matches!(resume, ResumeState::Restarted));
+            let part = PartFile::open(corrupt_target.clone(), false).unwrap();
+            let mut obs = TestObserver::default();
+            part.transfer_from(&healthy, checksum, never_cancel(), &mut obs)
+                .unwrap();
+            assert_eq!(obs.starts, [TransferStart::Restarted]);
+            assert_eq!(std::fs::read(&corrupt_target).unwrap(), payload);
 
-            let (_, resume) =
-                PartFile::open(corrupt_target.clone(), checksum, &healthy, true).unwrap();
-            assert!(matches!(resume, ResumeState::Fresh));
+            std::fs::write(&corrupt_target, b"existing good file").unwrap();
+            std::fs::write(part_path_for(&corrupt_target), b"corrupt data").unwrap();
+            let part = PartFile::open(corrupt_target.clone(), true).unwrap();
+            let mut obs = TestObserver::default();
+            // Verify force=true leaves existing final_path intact until transfer finishes.
             assert_eq!(
                 std::fs::read(&corrupt_target).unwrap(),
                 b"existing good file"
             );
+            part.transfer_from(&healthy, checksum, never_cancel(), &mut obs)
+                .unwrap();
+            assert_eq!(obs.starts, [TransferStart::Fresh]);
+            assert_eq!(std::fs::read(&corrupt_target).unwrap(), payload);
 
             // 4. Coalescing + final checkpoint flush on transient error even when interval > written bytes
             let coalesce_target = dir.0.join("coalesce.bin");
-            let write_calls = Arc::new(AtomicU64::new(0));
-            let write_calls_cb = Arc::clone(&write_calls);
-            let (part, _) =
-                PartFile::open(coalesce_target.clone(), checksum, &healthy, false).unwrap();
-            let reader = healthy.open().await.unwrap();
-            part.write_from_with_interval(reader, 1024 * 1024, never_cancel(), move |_| {
-                write_calls_cb.fetch_add(1, Ordering::Relaxed);
-            })
+            let part = PartFile::open(coalesce_target.clone(), false).unwrap();
+            let mut obs = TestObserver::default();
+            part.transfer_from_with_interval(
+                &healthy,
+                checksum,
+                1024 * 1024,
+                never_cancel(),
+                &mut obs,
+            )
             .unwrap();
             // 128_000 bytes delivered in 16 KiB chunks coalesces into a single disk write.
-            assert_eq!(write_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(obs.write_calls, 1);
 
             let flush_target = dir.0.join("flush_on_err.bin");
-            let (part, _) = PartFile::open(flush_target.clone(), checksum, &flaky, false).unwrap();
-            let reader = flaky.open().await.unwrap();
+            let part = PartFile::open(flush_target.clone(), false).unwrap();
             let err = part
-                .write_from_with_interval(reader, 1024 * 1024, never_cancel(), |_| {})
+                .transfer_from_with_interval(&flaky, checksum, 1024 * 1024, never_cancel(), &mut ())
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
-            let (_, resume) = PartFile::open(flush_target, checksum, &healthy, false).unwrap();
-            match resume {
-                ResumeState::Resumed { checkpoint, .. } => {
-                    assert_eq!(checkpoint.output_offset(), 64 * 1024);
-                }
-                _ => panic!("expected final checkpoint flushed on transient error"),
-            }
+            let part = PartFile::open(flush_target, false).unwrap();
+            let mut obs = TestObserver::default();
+            part.transfer_from(&healthy, checksum, never_cancel(), &mut obs)
+                .unwrap();
+            assert_eq!(
+                obs.starts,
+                [TransferStart::Resumed {
+                    output_offset: 64 * 1024,
+                    source_offset: 64 * 1024,
+                }]
+            );
 
-            // 5. Cancellation saves checkpoint; InvalidData does not advance checkpoint
-            enum AfterFirstRead {
-                Cancel(watch::Sender<bool>),
-                InvalidData,
+            // 5. Cancellation saves checkpoint
+            struct CancelAfterFirstSource {
+                data: Vec<u8>,
+                cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
             }
-            struct OneShotReader {
+            struct CancelAfterFirstReader {
                 data: Vec<u8>,
                 pos: usize,
-                after: Option<AfterFirstRead>,
+                cancel_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
             }
-            impl AsyncRead for OneShotReader {
+            impl AsyncRead for CancelAfterFirstReader {
                 fn poll_read(
                     mut self: Pin<&mut Self>,
                     _cx: &mut Context<'_>,
@@ -553,265 +534,65 @@ mod tests {
                         let n = (32 * 1024).min(self.data.len()).min(buf.len());
                         buf[..n].copy_from_slice(&self.data[..n]);
                         self.pos = n;
-                        if matches!(self.after, Some(AfterFirstRead::Cancel(_)))
-                            && let Some(AfterFirstRead::Cancel(tx)) = self.after.take()
-                        {
+                        if let Some(tx) = self.cancel_tx.lock().unwrap().take() {
                             let _ = tx.send(true);
                         }
                         return Poll::Ready(Ok(n));
                     }
-                    match self.after.take() {
-                        Some(AfterFirstRead::InvalidData) => Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "simulated stream corruption",
-                        ))),
-                        _ => Poll::Pending,
-                    }
+                    Poll::Pending
                 }
             }
-            impl ResumableAsyncRead for OneShotReader {
-                type Checkpoint = OffsetCheckpoint;
-                fn checkpoint(&self) -> Option<OffsetCheckpoint> {
-                    (self.pos > 0 && self.pos < self.data.len())
-                        .then_some(OffsetCheckpoint::new(self.pos as u64))
+            impl DataSource for CancelAfterFirstSource {
+                fn size(&self) -> u64 {
+                    self.data.len() as u64
+                }
+
+                async fn fetch_range(
+                    &self,
+                    _range: impl RangeBounds<u64> + Send,
+                ) -> io::Result<impl AsyncRead + Send + Unpin> {
+                    Ok(CancelAfterFirstReader {
+                        data: self.data.clone(),
+                        pos: 0,
+                        cancel_tx: Arc::clone(&self.cancel_tx),
+                    })
                 }
             }
 
             let cancel_target = dir.0.join("cancelled.bin");
             let (cancel_tx, cancel_rx) = watch::channel(false);
-            let (part, _) =
-                PartFile::open(cancel_target.clone(), checksum, &healthy, false).unwrap();
+            let cancel_source = CancelAfterFirstSource {
+                data: payload.clone(),
+                cancel_tx: Arc::new(Mutex::new(Some(cancel_tx))),
+            };
+            let part = PartFile::open(cancel_target.clone(), false).unwrap();
             let err = part
-                .write_from_with_interval(
-                    OneShotReader {
-                        data: payload.clone(),
-                        pos: 0,
-                        after: Some(AfterFirstRead::Cancel(cancel_tx)),
-                    },
+                .transfer_from_with_interval(
+                    &cancel_source,
+                    checksum,
                     1024 * 1024,
                     cancel_rx,
-                    |_| {},
+                    &mut (),
                 )
                 .unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::Interrupted);
-            let (_, resume) = PartFile::open(cancel_target, checksum, &healthy, false).unwrap();
-            match resume {
-                ResumeState::Resumed { checkpoint, .. } => {
-                    assert_eq!(checkpoint.output_offset(), 32 * 1024);
-                }
-                _ => panic!("expected checkpoint saved on cancellation"),
-            }
+            let part = PartFile::open(cancel_target, false).unwrap();
+            let mut obs = TestObserver::default();
+            part.transfer_from(&healthy, checksum, never_cancel(), &mut obs)
+                .unwrap();
+            assert_eq!(
+                obs.starts,
+                [TransferStart::Resumed {
+                    output_offset: 32 * 1024,
+                    source_offset: 32 * 1024,
+                }]
+            );
 
-            let invalid_target = dir.0.join("invalid_data.bin");
-            let (part, _) =
-                PartFile::open(invalid_target.clone(), checksum, &healthy, false).unwrap();
-            let err = part
-                .write_from_with_interval(
-                    OneShotReader {
-                        data: payload.clone(),
-                        pos: 0,
-                        after: Some(AfterFirstRead::InvalidData),
-                    },
-                    1024 * 1024,
-                    never_cancel(),
-                    |_| {},
-                )
-                .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-            let (_, resume) = PartFile::open(invalid_target, checksum, &healthy, false).unwrap();
-            assert!(matches!(resume, ResumeState::Fresh));
-
-            // 6. Writer error fails fast even if the reader stalls indefinitely on the next read
-            let overflow_target = dir.0.join("overflow.bin");
-            let big_source = DataStream::new(vec![0u8; 4 * 1024 * 1024]);
-            struct OverflowThenHang {
-                step: usize,
-            }
-            impl AsyncRead for OverflowThenHang {
-                fn poll_read(
-                    mut self: Pin<&mut Self>,
-                    _cx: &mut Context<'_>,
-                    buf: &mut [u8],
-                ) -> Poll<io::Result<usize>> {
-                    match self.step {
-                        0 | 1 => {
-                            self.step += 1;
-                            buf.fill(0xAA);
-                            Poll::Ready(Ok(buf.len()))
-                        }
-                        2 => {
-                            // Exceeds 4 MiB target_size; verify overflow is rejected
-                            // synchronously before step 3 is ever polled.
-                            self.step += 1;
-                            buf.fill(0xBB);
-                            Poll::Ready(Ok(buf.len()))
-                        }
-                        _ => Poll::Pending,
-                    }
-                }
-            }
-            impl ResumableAsyncRead for OverflowThenHang {
-                type Checkpoint = OffsetCheckpoint;
-                fn checkpoint(&self) -> Option<OffsetCheckpoint> {
-                    None
-                }
-            }
-
-            let (part, _) = PartFile::open(overflow_target, checksum, &big_source, false).unwrap();
-            let err = tokio::time::timeout(
-                Duration::from_secs(2),
-                tokio::task::spawn_blocking(move || {
-                    part.write_from_with_interval(
-                        OverflowThenHang { step: 0 },
-                        CHECKPOINT_INTERVAL,
-                        never_cancel(),
-                        |_| {},
-                    )
-                }),
-            )
-            .await
-            .expect("writer failure must fail fast without timing out")
-            .unwrap()
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        });
-    }
-
-    #[test]
-    fn test_part_file_loads_resume_dictionary_from_disk() {
-        struct DictSource {
-            inner: DataStream<Vec<u8>>,
-            dict_len: usize,
-        }
-
-        impl ResumableStream for DictSource {
-            type Checkpoint = OffsetCheckpoint;
-
-            fn output_size(&self) -> u64 {
-                self.inner.output_size()
-            }
-
-            fn source_size(&self) -> u64 {
-                self.inner.source_size()
-            }
-
-            fn resume_dict_len(&self, checkpoint: &OffsetCheckpoint) -> Option<usize> {
-                self.inner
-                    .resume_dict_len(checkpoint)
-                    .map(|_| self.dict_len.min(checkpoint.output_offset() as usize))
-            }
-
-            async fn open(
-                &self,
-            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
-                self.inner.open().await
-            }
-
-            async fn resume<'a>(
-                &'a self,
-                checkpoint: &OffsetCheckpoint,
-                dict: &[u8],
-            ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint> + use<'a>>
-            {
-                self.inner.resume(checkpoint, dict).await
-            }
-        }
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-
-        let dir = TempDir::new("dict");
-        let final_path = dir.0.join("entry.tar");
-        let checksum = TEST_CHECKSUM;
-        let payload: Vec<u8> = (0..8192).map(|i| ((i * 17) ^ (i >> 3)) as u8).collect();
-        let src = DictSource {
-            inner: DataStream::new(payload.clone()),
-            dict_len: 512,
-        };
-
-        // Pre-populate .part with first 4096 bytes and sidecar checkpoint at 4096.
-        let cp = OffsetCheckpoint::new(4096);
-        let meta = CheckpointMeta {
-            checksum,
-            target_size: payload.len() as u64,
-            state: CheckpointState::Offset(cp),
-        };
-
-        let part_path = part_path_for(&final_path);
-        let meta_path = meta_path_for(&part_path);
-        std::fs::write(&part_path, &payload[..4096]).unwrap();
-        std::fs::write(&meta_path, meta.to_bytes()).unwrap();
-
-        rt.block_on(async {
-            let (_, resume) = PartFile::open(final_path.clone(), checksum, &src, false).unwrap();
-            match resume {
-                ResumeState::Resumed { checkpoint, dict } => {
-                    assert_eq!(checkpoint, cp);
-                    assert_eq!(dict, &payload[4096 - 512..4096]);
-                }
-                _ => panic!("expected Resumed state with dictionary"),
-            }
-
-            // Truncated .part (shorter than persisted checkpoint offset) safely restarts.
-            std::fs::write(&part_path, &payload[..1024]).unwrap();
-            let (_, resume) = PartFile::open(final_path.clone(), checksum, &src, false).unwrap();
-            assert!(matches!(resume, ResumeState::Restarted));
-            assert!(!meta_path.exists());
-
-            // Restore valid files so BadDictSource exercises dict_len > output_offset rejection.
-            std::fs::write(&part_path, &payload[..4096]).unwrap();
-            std::fs::write(&meta_path, meta.to_bytes()).unwrap();
-
-            // A source reporting an invalid dict_len > output_offset safely restarts
-            // instead of panicking on offset subtraction.
-            struct BadDictSource(DataStream<Vec<u8>>);
-            impl ResumableStream for BadDictSource {
-                type Checkpoint = OffsetCheckpoint;
-
-                fn output_size(&self) -> u64 {
-                    self.0.output_size()
-                }
-                fn source_size(&self) -> u64 {
-                    self.0.source_size()
-                }
-                fn resume_dict_len(&self, _checkpoint: &OffsetCheckpoint) -> Option<usize> {
-                    Some(8192) // larger than output_offset (4096)
-                }
-                async fn open(
-                    &self,
-                ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>>
-                {
-                    self.0.open().await
-                }
-                async fn resume<'a>(
-                    &'a self,
-                    checkpoint: &OffsetCheckpoint,
-                    dict: &[u8],
-                ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint> + use<'a>>
-                {
-                    self.0.resume(checkpoint, dict).await
-                }
-            }
-            let (_, resume) = PartFile::open(
-                final_path,
-                checksum,
-                &BadDictSource(DataStream::new(payload)),
-                false,
-            )
-            .unwrap();
-            assert!(matches!(resume, ResumeState::Restarted));
-
-            // 0-byte stream opens, writes, and finalizes cleanly without empty-buffer stalls.
+            // 6. 0-byte stream opens, writes, and finalizes cleanly without empty-buffer stalls.
             let empty_path = dir.0.join("empty.bin");
-            let empty_src = DataStream::new(Vec::<u8>::new());
-            let (part, resume) =
-                PartFile::open(empty_path.clone(), checksum, &empty_src, false).unwrap();
-            assert!(matches!(resume, ResumeState::Fresh));
-            let reader = empty_src.open().await.unwrap();
-            part.write_from(reader, watch::channel(false).1, |_| {})
+            let empty_src = Vec::<u8>::new();
+            let part = PartFile::open(empty_path.clone(), false).unwrap();
+            part.transfer_from(&empty_src, checksum, never_cancel(), &mut ())
                 .unwrap();
             assert_eq!(std::fs::read(&empty_path).unwrap(), b"");
         });

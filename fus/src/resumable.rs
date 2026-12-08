@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Resumable sequential streaming abstractions: [`Checkpoint`], [`ResumableAsyncRead`],
-//! [`ResumableStream`], [`OffsetCheckpoint`], and [`DataStream`].
+//! Checkpointable, resumable transfer abstractions: [`Resumable`] and internal checkpoint primitives.
 
+use crate::checkpoint::CheckpointState;
 use crate::compat::{MaybeSend, MaybeSync};
 use crate::data::DataSource;
 use binrw::binrw;
@@ -39,7 +39,7 @@ pub(crate) fn poll_read_retry_eintr<R: AsyncRead + Unpin>(
 }
 
 /// Mid-stream resume checkpoint emitted by a [`ResumableAsyncRead`].
-pub trait Checkpoint: MaybeSend + MaybeSync {
+pub(crate) trait Checkpoint: MaybeSend + MaybeSync {
     /// Consumed byte offset in the underlying (possibly compressed) source stream.
     fn source_offset(&self) -> u64;
 
@@ -53,7 +53,7 @@ pub trait Checkpoint: MaybeSend + MaybeSync {
 /// Consumed through standard [`AsyncRead`] (`read`, `copy`, `read_to_end`, etc.),
 /// while [`checkpoint`](Self::checkpoint) exposes the latest resumable checkpoint
 /// whose output bytes have already been delivered to the caller.
-pub trait ResumableAsyncRead: AsyncRead + MaybeSend + Unpin {
+pub(crate) trait ResumableAsyncRead: AsyncRead + MaybeSend + Unpin {
     /// Resumable checkpoint type emitted by this reader.
     type Checkpoint: Checkpoint;
 
@@ -64,65 +64,67 @@ pub trait ResumableAsyncRead: AsyncRead + MaybeSend + Unpin {
     fn checkpoint(&self) -> Option<Self::Checkpoint>;
 }
 
-/// Resumable, checkpointable sequential stream.
-///
-/// Implemented by [`DataStream`] (wrapping any random-access [`DataSource`] with
-/// [`OffsetCheckpoint`]) and [`ZipEntryStream`](crate::ZipEntryStream) (streaming
-/// decompressed, CRC-verified archive entries with [`ZipCheckpoint`](crate::ZipCheckpoint)).
-pub trait ResumableStream: MaybeSend + MaybeSync {
-    /// Mid-stream checkpoint type for this stream.
-    type Checkpoint: Checkpoint;
+pub(crate) mod sealed {
+    use super::*;
 
-    /// Exact byte length of the output stream.
+    pub(crate) trait ResumableInternal: MaybeSend + MaybeSync {
+        type Checkpoint: Checkpoint + Into<CheckpointState> + TryFrom<CheckpointState>;
+
+        fn resume_dict_len(&self, checkpoint: &Self::Checkpoint) -> Option<usize>;
+
+        fn open_resumable(
+            &self,
+        ) -> impl Future<
+            Output = io::Result<impl ResumableAsyncRead<Checkpoint = Self::Checkpoint>>,
+        > + MaybeSend;
+
+        fn resume<'a>(
+            &'a self,
+            checkpoint: &Self::Checkpoint,
+            dict: &[u8],
+        ) -> impl Future<
+            Output = io::Result<
+                impl ResumableAsyncRead<Checkpoint = Self::Checkpoint> + use<'a, Self>,
+            >,
+        > + MaybeSend;
+    }
+}
+
+/// Checkpointable, resumable sequential transfer source.
+///
+/// Implemented for every random-access [`DataSource`] and for
+/// [`ZipEntryStream`](crate::ZipEntryStream).
+#[allow(private_bounds)]
+pub trait Resumable: MaybeSend + MaybeSync + sealed::ResumableInternal {
+    /// Exact byte length of the output produced by this source.
     fn output_size(&self) -> u64;
 
     /// Total byte length of the underlying (possibly compressed) source stream.
     fn source_size(&self) -> u64;
 
-    /// Validates that `checkpoint` is a resumable mid-stream position for this stream
-    /// and returns the number of trailing output bytes (ending at `checkpoint.output_offset()`)
-    /// required as the resume dictionary for [`resume`](Self::resume).
-    ///
-    /// Returns `None` if `checkpoint` is at the start/end, out of bounds, or incompatible
-    /// with this stream. When `Some(dict_len)` is returned, callers can rely on
-    /// `0 < checkpoint.source_offset()`, `checkpoint.output_offset() < self.output_size()`,
-    /// and `dict_len as u64 <= checkpoint.output_offset()`.
-    fn resume_dict_len(&self, checkpoint: &Self::Checkpoint) -> Option<usize>;
-
-    /// Opens a checkpointable reader starting from the beginning of the stream.
+    /// Opens an async sequential reader starting from the beginning of the stream.
     fn open(
         &self,
-    ) -> impl Future<Output = io::Result<impl ResumableAsyncRead<Checkpoint = Self::Checkpoint>>>
-    + MaybeSend;
-
-    /// Resumes streaming from `checkpoint`.
-    ///
-    /// `dict` must contain at least `self.resume_dict_len(checkpoint)` trailing
-    /// output bytes ending at `checkpoint.output_offset()`.
-    fn resume<'a>(
-        &'a self,
-        checkpoint: &Self::Checkpoint,
-        dict: &[u8],
-    ) -> impl Future<
-        Output = io::Result<impl ResumableAsyncRead<Checkpoint = Self::Checkpoint> + use<'a, Self>>,
-    > + MaybeSend;
+    ) -> impl Future<Output = io::Result<impl AsyncRead + MaybeSend + Unpin>> + MaybeSend {
+        async move { self.open_resumable().await }
+    }
 }
 
-/// Offset-only [`Checkpoint`] for [`DataStream`] transfers.
+/// Offset-only [`Checkpoint`] for raw [`DataSource`] transfers.
 ///
 /// Implements [`binrw::BinRead`] and [`binrw::BinWrite`] as an 8-byte little-endian
 /// non-zero offset.
 #[binrw]
 #[brw(little)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OffsetCheckpoint {
+pub(crate) struct OffsetCheckpoint {
     #[br(assert(offset > 0, "offset checkpoint must be non-zero"))]
     offset: u64,
 }
 
 impl OffsetCheckpoint {
     /// Creates an offset-only checkpoint at byte `offset`.
-    pub const fn new(offset: u64) -> Self {
+    pub(crate) const fn new(offset: u64) -> Self {
         Self { offset }
     }
 }
@@ -207,41 +209,18 @@ impl<R: AsyncRead + MaybeSend + Unpin> AsyncRead for OffsetResumableReader<R> {
     }
 }
 
-/// Adapter exposing any random-access [`DataSource`] as a [`ResumableStream`]
-/// with [`OffsetCheckpoint`]s.
-#[derive(Debug, Clone)]
-pub struct DataStream<S: DataSource>(S);
-
-impl<S: DataSource> DataStream<S> {
-    /// Wraps `source` as a checkpointable sequential stream.
-    pub const fn new(source: S) -> Self {
-        Self(source)
-    }
-
-    /// Consumes this adapter and returns the underlying [`DataSource`].
-    pub fn into_inner(self) -> S {
-        self.0
-    }
-}
-
-impl<S: DataSource> ResumableStream for DataStream<S> {
+impl<S: DataSource> sealed::ResumableInternal for S {
     type Checkpoint = OffsetCheckpoint;
 
-    fn output_size(&self) -> u64 {
-        self.0.size()
-    }
-
-    fn source_size(&self) -> u64 {
-        self.0.size()
-    }
-
     fn resume_dict_len(&self, checkpoint: &OffsetCheckpoint) -> Option<usize> {
-        (checkpoint.offset > 0 && checkpoint.offset < self.0.size()).then_some(0)
+        (checkpoint.offset > 0 && checkpoint.offset < self.size()).then_some(0)
     }
 
-    async fn open(&self) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
-        let size = self.0.size();
-        let reader = self.0.fetch_range(..).await?;
+    async fn open_resumable(
+        &self,
+    ) -> io::Result<impl ResumableAsyncRead<Checkpoint = OffsetCheckpoint>> {
+        let size = self.size();
+        let reader = self.fetch_range(..).await?;
         Ok(OffsetResumableReader::new(reader, size, 0))
     }
 
@@ -256,14 +235,25 @@ impl<S: DataSource> ResumableStream for DataStream<S> {
                 "invalid or out-of-bounds offset checkpoint",
             ));
         }
-        let size = self.0.size();
-        let reader = self.0.fetch_range(checkpoint.offset..).await?;
+        let size = self.size();
+        let reader = self.fetch_range(checkpoint.offset..).await?;
         Ok(OffsetResumableReader::new(reader, size, checkpoint.offset))
+    }
+}
+
+impl<S: DataSource> Resumable for S {
+    fn output_size(&self) -> u64 {
+        self.size()
+    }
+
+    fn source_size(&self) -> u64 {
+        self.size()
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::sealed::ResumableInternal;
     use super::*;
     use binrw::{BinRead, BinWrite};
     use futures::executor::block_on;
@@ -286,14 +276,14 @@ mod tests {
     }
 
     #[test]
-    fn test_data_stream_resume_and_errors() {
+    fn test_data_source_resume_and_errors() {
         let payload: Vec<u8> = (0..4096).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
-        let stream = DataStream::new(payload.as_slice());
-        assert_eq!(stream.output_size(), 4096);
-        assert_eq!(stream.source_size(), 4096);
+        let source = payload.as_slice();
+        assert_eq!(source.output_size(), 4096);
+        assert_eq!(source.source_size(), 4096);
 
         block_on(async {
-            let mut r = stream.open().await.unwrap();
+            let mut r = source.open_resumable().await.unwrap();
             assert_eq!(r.checkpoint(), None);
             let mut head = vec![0u8; 1000];
             let n = r.read(&mut head).await.unwrap();
@@ -301,15 +291,15 @@ mod tests {
             assert_eq!(n, 1000);
             assert_eq!(cp.source_offset(), 1000);
             assert_eq!(cp.output_offset(), 1000);
-            assert_eq!(stream.resume_dict_len(&cp), Some(0));
-            assert_eq!(stream.resume_dict_len(&OffsetCheckpoint::new(0)), None);
-            assert_eq!(stream.resume_dict_len(&OffsetCheckpoint::new(4096)), None);
-            assert_eq!(stream.resume_dict_len(&OffsetCheckpoint::new(4097)), None);
+            assert_eq!(source.resume_dict_len(&cp), Some(0));
+            assert_eq!(source.resume_dict_len(&OffsetCheckpoint::new(0)), None);
+            assert_eq!(source.resume_dict_len(&OffsetCheckpoint::new(4096)), None);
+            assert_eq!(source.resume_dict_len(&OffsetCheckpoint::new(4097)), None);
 
             // Returned reader does not borrow the checkpoint or dictionary past `.await`.
             let mut resumed_reader = {
                 let dict = Vec::new();
-                stream.resume(&cp, &dict).await.unwrap()
+                source.resume(&cp, &dict).await.unwrap()
             };
             let mut resumed = head;
             resumed_reader.read_to_end(&mut resumed).await.unwrap();
@@ -317,7 +307,7 @@ mod tests {
 
             // Resuming at 0 or EOF is rejected with InvalidInput
             for bad in [0, 4096, 4097] {
-                let err = stream
+                let err = source
                     .resume(&OffsetCheckpoint::new(bad), &[])
                     .await
                     .err()
@@ -326,7 +316,7 @@ mod tests {
             }
 
             // Reading the final byte suppresses checkpoint() before EOF is polled
-            let mut full_reader = stream.open().await.unwrap();
+            let mut full_reader = source.open_resumable().await.unwrap();
             let mut all = vec![0u8; 4096];
             full_reader.read_exact(&mut all).await.unwrap();
             assert_eq!(full_reader.checkpoint(), None);

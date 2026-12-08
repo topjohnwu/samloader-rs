@@ -15,7 +15,7 @@
 //! Stateful ZIP entry [`ResumableAsyncRead`] supporting `Stored` and `Z_BLOCK`-checkpointed `Deflate`.
 
 use crate::compat::MaybeSend;
-use crate::stream::{Checkpoint, ResumableAsyncRead, poll_read_retry_eintr};
+use crate::resumable::{Checkpoint, ResumableAsyncRead, poll_read_retry_eintr};
 use crate::zip::Compression;
 use binrw::binrw;
 use core::ffi::c_int;
@@ -57,14 +57,11 @@ enum ZipCheckpointKind {
 /// transfers (`Stored` or `Deflate`).
 ///
 /// Implements [`binrw::BinRead`] and [`binrw::BinWrite`] in a compact little-endian
-/// binary format (13 bytes for `Stored`, 23 bytes for `Deflate`), and can be passed to
-/// [`ResumableStream::resume`](crate::ResumableStream::resume) along with the trailing
-/// uncompressed dictionary bytes indicated by
-/// [`ResumableStream::resume_dict_len`](crate::ResumableStream::resume_dict_len).
+/// binary format (13 bytes for `Stored`, 23 bytes for `Deflate`).
 #[binrw]
 #[brw(little)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ZipCheckpoint(ZipCheckpointKind);
+pub(crate) struct ZipCheckpoint(ZipCheckpointKind);
 
 impl Checkpoint for ZipCheckpoint {
     fn source_offset(&self) -> u64 {

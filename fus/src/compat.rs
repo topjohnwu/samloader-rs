@@ -65,6 +65,40 @@ pub(crate) fn sleep(duration: Duration) -> futures_timer::Delay {
     futures_timer::Delay::new(duration)
 }
 
+/// Cross-target elapsed-time tracker using `std::time::Instant` on native and
+/// `js_sys::Date::now()` on WebAssembly (with backward wall-clock jump safety).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub(crate) struct Clock(std::time::Instant);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Clock {
+    pub(crate) fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    pub(crate) fn elapsed_at_least(&self, threshold: Duration) -> bool {
+        self.0.elapsed() >= threshold
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy)]
+pub(crate) struct Clock(f64);
+
+#[cfg(target_arch = "wasm32")]
+impl Clock {
+    pub(crate) fn now() -> Self {
+        Self(js_sys::Date::now())
+    }
+
+    pub(crate) fn elapsed_at_least(&self, threshold: Duration) -> bool {
+        let now = js_sys::Date::now();
+        let threshold_ms = threshold.as_secs_f64() * 1000.0;
+        now < self.0 || (now - self.0) >= threshold_ms
+    }
+}
+
 /// Cross-target background worker set that spawns onto the active Tokio runtime
 /// on native targets and onto the local microtask queue via `spawn_local` on
 /// WebAssembly, aborting all live tasks automatically on drop.

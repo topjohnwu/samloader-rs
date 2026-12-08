@@ -16,18 +16,16 @@ mod part;
 mod progress;
 
 use crate::cli::DownloadArgs;
-use part::{PartFile, ResumeState, part_path_for, wait_cancelled};
-use progress::{CliObserver, FileLabel};
-use samloader_fus::futures::future::{self, Either, try_join_all};
+use part::{PartFile, PartObserver, part_path_for};
+use progress::{CliObserver, FileLabel, TransferProgress};
+use samloader_fus::futures::future::try_join_all;
 use samloader_fus::{
-    BinaryInform, Checkpoint, CheckpointState, DataStream, DownloadSession, FusClient,
-    OdinComponent, ParallelDataSource, ReqwestClient, ResumableStream, ZipArchive, ZipEntry,
+    BinaryInform, DownloadSession, FusClient, OdinComponent, ParallelDataSource, ReqwestClient,
+    Resumable, TransferStart, ZipArchive, ZipEntry,
 };
 use std::error::Error;
-use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::Arc;
 use tokio::sync::watch;
 
@@ -59,19 +57,6 @@ impl CancelGuard {
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         self.task.abort();
-    }
-}
-
-async fn cancellable_io<T>(
-    cancel_rx: &mut watch::Receiver<bool>,
-    fut: impl Future<Output = io::Result<T>>,
-) -> io::Result<T> {
-    match future::select(pin!(wait_cancelled(cancel_rx)), pin!(fut)).await {
-        Either::Left(_) => Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "download interrupted",
-        )),
-        Either::Right((res, _)) => res,
     }
 }
 
@@ -132,7 +117,7 @@ fn select_entries<'a>(
     Ok(list)
 }
 
-async fn transfer_file<S>(
+async fn transfer_file<S: Resumable>(
     source: &S,
     final_path: PathBuf,
     checksum: [u8; 16],
@@ -140,60 +125,75 @@ async fn transfer_file<S>(
     observer: &CliObserver,
     label: Option<FileLabel<'_>>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(), Box<dyn Error>>
-where
-    S: ResumableStream,
-    S::Checkpoint: Into<CheckpointState> + TryFrom<CheckpointState>,
-{
+) -> Result<(), Box<dyn Error>> {
     if *cancel_rx.borrow() {
         return Err("Download interrupted".into());
     }
 
-    let target_size = source.output_size();
-    let (part, resume) = PartFile::open(final_path, checksum, source, force)?;
+    struct CliPartObserver<'a> {
+        observer: &'a CliObserver,
+        label: Option<FileLabel<'a>>,
+        target_size: u64,
+        source_size: u64,
+        progress: Option<TransferProgress<'a>>,
+    }
 
-    let (resumed_wire, resumed_out) = match &resume {
-        ResumeState::Resumed { checkpoint, .. } => {
-            (checkpoint.source_offset(), checkpoint.output_offset())
+    impl PartObserver for CliPartObserver<'_> {
+        fn on_start(&mut self, start: TransferStart) {
+            let (resumed_wire, resumed_out, restarted) = match start {
+                TransferStart::Fresh => (0, 0, false),
+                TransferStart::Restarted => (0, 0, true),
+                TransferStart::Resumed {
+                    output_offset,
+                    source_offset,
+                } => (source_offset, output_offset, false),
+                _ => (0, 0, false),
+            };
+            self.progress = Some(self.observer.start_transfer(
+                self.label,
+                self.target_size,
+                self.source_size.saturating_sub(resumed_wire),
+                resumed_out,
+                restarted,
+            ));
         }
-        ResumeState::Fresh | ResumeState::Restarted => (0, 0),
-    };
 
-    let progress = observer.start_transfer(
-        label,
-        target_size,
-        source.source_size().saturating_sub(resumed_wire),
-        resumed_out,
-        matches!(resume, ResumeState::Restarted),
-    );
-
-    let write_cancel = cancel_rx.clone();
-    let res = async {
-        match resume {
-            ResumeState::Resumed { checkpoint, dict } => {
-                let reader = cancellable_io(cancel_rx, source.resume(&checkpoint, &dict)).await?;
-                drop(dict);
-                part.write_from(reader, write_cancel, progress.on_written())
-            }
-            ResumeState::Fresh | ResumeState::Restarted => {
-                let reader = cancellable_io(cancel_rx, source.open()).await?;
-                part.write_from(reader, write_cancel, progress.on_written())
+        fn on_written(&mut self, bytes: u64) {
+            if let Some(progress) = &self.progress {
+                progress.inc_written(bytes);
             }
         }
     }
-    .await;
+
+    let part = PartFile::open(final_path, force)?;
+    let mut part_observer = CliPartObserver {
+        observer,
+        label,
+        target_size: source.output_size(),
+        source_size: source.source_size(),
+        progress: None,
+    };
+
+    let res = part.transfer_from(source, checksum, cancel_rx.clone(), &mut part_observer);
+    let progress = part_observer.progress.take();
 
     match res {
         Ok(()) => {
-            progress.finish();
+            if let Some(progress) = progress {
+                progress.finish();
+            }
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::Interrupted && *cancel_rx.borrow() => {
-            progress.interrupt();
+            if let Some(progress) = progress {
+                progress.interrupt();
+            }
             Err("Download interrupted".into())
         }
         Err(e) => {
-            progress.abandon();
+            if let Some(progress) = progress {
+                progress.abandon();
+            }
             Err(format!("Download failed: {e}").into())
         }
     }
@@ -229,11 +229,10 @@ async fn download_raw(
     );
 
     let parallel = init_parallel_source(client, info, concurrency, &observer).await?;
-    let stream = DataStream::new(parallel);
     let mut cancel = CancelGuard::new();
 
     transfer_file(
-        &stream,
+        &parallel,
         final_path,
         checksum,
         args.force,

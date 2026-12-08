@@ -701,6 +701,21 @@ impl PartHandle {
         }
     }
 
+    pub(crate) async fn clear_meta(&mut self) -> Result<(), String> {
+        match self {
+            Self::Opfs(h) => {
+                h.close_meta_sync();
+                remove_entry_if_exists(&h.part_dir.dir, &h.part_dir.meta_name, false).await?;
+                Ok(())
+            }
+            Self::Directory(h) => {
+                h.pending_meta = None;
+                remove_entry_if_exists(&h.part_dir.dir, &h.part_dir.meta_name, false).await?;
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn finalize(self) -> Result<(), String> {
         match self {
             Self::Opfs(mut h) => {
