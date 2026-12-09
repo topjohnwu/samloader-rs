@@ -39,7 +39,10 @@ pub use error::{FlashError, LokeError, OdinError};
 pub use firmware::verify_md5_footer;
 pub use flash::{FlashRequest, PartitionTarget, PreparedFlash};
 pub use modem::{DownloadModeReboot, reboot_download};
-pub use progress::{FlashEvent, FlashProgress, clear_progress, set_progress};
+pub use progress::{
+    FlashEvent, FlashProgress, FlashWarning, SkipReason, clear_progress, set_progress,
+    with_progress,
+};
 pub use session::{OdinConnection, OdinSession, RebootMode, SalesCode};
 
 // Re-export public dependencies to avoid type mismatch and SemVer issues in public APIs.

@@ -16,7 +16,7 @@
 
 use super::tar::TarArchive;
 use crate::FlashError;
-use crate::progress::{self, FlashEvent};
+use crate::progress::{self, FlashEvent, SkipReason};
 use fast_md5::Md5;
 use futures::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt};
 use std::collections::HashSet;
@@ -269,10 +269,10 @@ impl PackageIndex {
                     if allowlist.contains(&entry.normalized_name) {
                         resolved_entries.push(entry);
                     } else {
-                        progress::println(&format!(
-                            "Skipping {} (not in download-list.txt)",
-                            entry.original_name
-                        ));
+                        progress::on_event(FlashEvent::PartitionSkipped {
+                            name: &entry.original_name,
+                            reason: SkipReason::NotInDownloadList,
+                        });
                     }
                 } else {
                     resolved_entries.push(entry);
@@ -312,6 +312,7 @@ mod tests {
     use crate::test_util::build_tar;
     use futures::io::Cursor;
     use std::fmt::Write;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     struct TestProgress {
@@ -322,7 +323,7 @@ mod tests {
     }
 
     impl TestProgress {
-        const fn new() -> Self {
+        fn new() -> Self {
             Self {
                 started_total: AtomicU64::new(0),
                 inc_bytes: AtomicU64::new(0),
@@ -330,20 +331,9 @@ mod tests {
                 failed: AtomicBool::new(false),
             }
         }
-
-        fn reset(&self) {
-            self.started_total.store(0, Ordering::Relaxed);
-            self.inc_bytes.store(0, Ordering::Relaxed);
-            self.ended.store(false, Ordering::Relaxed);
-            self.failed.store(false, Ordering::Relaxed);
-        }
     }
 
-    static TEST_PROGRESS: TestProgress = TestProgress::new();
-
     impl FlashProgress for TestProgress {
-        fn set_length(&self, _len: u64) {}
-
         fn inc(&self, bytes: u64) {
             self.inc_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
@@ -368,10 +358,6 @@ mod tests {
 
     #[test]
     fn test_verify_md5_footer_success() {
-        let _guard = crate::progress::TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
         // Construct a synthetic TAR payload with zeroes padding and MD5 footer
         let payload = b"Hello, Odin TAR payload with some content!";
         let mut data = Vec::new();
@@ -390,31 +376,25 @@ mod tests {
         let footer = format!("{}  test.tar\n", hex_str);
         data.extend_from_slice(footer.as_bytes());
 
-        TEST_PROGRESS.reset();
-        crate::progress::set_progress(&TEST_PROGRESS);
-        let res = futures::executor::block_on(verify_md5_footer(Cursor::new(&data), "test.tar"));
-        crate::progress::clear_progress();
+        let progress = Arc::new(TestProgress::new());
+        let res = futures::executor::block_on(crate::with_progress(
+            Arc::clone(&progress),
+            verify_md5_footer(Cursor::new(&data), "test.tar"),
+        ));
 
         assert!(res.is_ok());
         let expected_total = (payload.len() + 1) as u64;
         assert_eq!(
-            TEST_PROGRESS.started_total.load(Ordering::Relaxed),
+            progress.started_total.load(Ordering::Relaxed),
             expected_total
         );
-        assert_eq!(
-            TEST_PROGRESS.inc_bytes.load(Ordering::Relaxed),
-            expected_total
-        );
-        assert!(TEST_PROGRESS.ended.load(Ordering::Relaxed));
-        assert!(!TEST_PROGRESS.failed.load(Ordering::Relaxed));
+        assert_eq!(progress.inc_bytes.load(Ordering::Relaxed), expected_total);
+        assert!(progress.ended.load(Ordering::Relaxed));
+        assert!(!progress.failed.load(Ordering::Relaxed));
     }
 
     #[test]
     fn test_verify_md5_footer_corruption() {
-        let _guard = crate::progress::TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
         let payload = b"Hello, Odin TAR payload with some content!";
         let mut data = Vec::new();
         data.extend_from_slice(payload);
@@ -424,14 +404,15 @@ mod tests {
         let footer = "0123456789abcdef0123456789abcdef  test.tar\n";
         data.extend_from_slice(footer.as_bytes());
 
-        TEST_PROGRESS.reset();
-        crate::progress::set_progress(&TEST_PROGRESS);
-        let res = futures::executor::block_on(verify_md5_footer(Cursor::new(&data), "test.tar"));
-        crate::progress::clear_progress();
+        let progress = Arc::new(TestProgress::new());
+        let res = futures::executor::block_on(crate::with_progress(
+            Arc::clone(&progress),
+            verify_md5_footer(Cursor::new(&data), "test.tar"),
+        ));
 
         assert!(res.is_err());
-        assert!(TEST_PROGRESS.failed.load(Ordering::Relaxed));
-        assert!(!TEST_PROGRESS.ended.load(Ordering::Relaxed));
+        assert!(progress.failed.load(Ordering::Relaxed));
+        assert!(!progress.ended.load(Ordering::Relaxed));
     }
 
     #[test]

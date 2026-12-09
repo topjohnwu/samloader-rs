@@ -600,85 +600,86 @@ fn test_execute_reports_read_errors_while_sending() {
 
 #[test]
 fn test_execute_with_local_pit_reports_once() {
-    struct Collector(std::sync::Mutex<Vec<String>>);
+    use std::sync::{Arc, Mutex};
+
+    struct Collector(Mutex<Vec<(String, SkipReason)>>);
 
     impl crate::FlashProgress for Collector {
-        fn println(&self, msg: &str) {
-            self.0.lock().unwrap().push(msg.to_string());
+        fn on_event(&self, event: FlashEvent<'_>) {
+            if let FlashEvent::PartitionSkipped { name, reason } = event {
+                self.0.lock().unwrap().push((name.to_string(), reason));
+            }
         }
     }
-
-    static COLLECTOR: Collector = Collector(std::sync::Mutex::new(Vec::new()));
-
-    let _guard = crate::progress::TEST_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
 
     let tar_bytes = build_tar(&[
         ("boot.img", b"DUMMY BOOT IMAGE DATA"),
         ("dtbo.img", b"DUMMY DTBO IMAGE DATA"),
     ]);
 
-    COLLECTOR.0.lock().unwrap().clear();
-    crate::progress::set_progress(&COLLECTOR);
-    let res = futures::executor::block_on(async {
+    let collector = Arc::new(Collector(Mutex::new(Vec::new())));
+    futures::executor::block_on(crate::with_progress(Arc::clone(&collector), async {
         let session = mock_session(MockBackend::new()).await;
 
         // The plan is checked against the local PIT and then rebuilt against the
-        // flashed PIT, but informational messages must only be printed once
+        // flashed PIT, but informational events must only be emitted once
         FlashRequest::new()
             .pit(Q7MQ_PIT)
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
             .skip(&["DTBO"])
             .run(session)
             .await
-    });
-    crate::progress::clear_progress();
-    res.unwrap();
+    }))
+    .unwrap();
 
-    let messages = COLLECTOR.0.lock().unwrap();
-    let count = messages
-        .iter()
-        .filter(|m| m.as_str() == "Skipping DTBO_A (excluded by skip filter)")
-        .count();
-    assert_eq!(count, 1, "messages: {:?}", *messages);
+    assert_eq!(
+        *collector.0.lock().unwrap(),
+        [("DTBO_A".to_string(), SkipReason::Excluded)]
+    );
 }
 
 #[test]
 fn test_execute_reports_flash_start() {
+    use std::sync::{Arc, Mutex};
+
     #[derive(Debug, PartialEq)]
     enum Recorded {
-        FlashStart { total_bytes: u64, partitions: usize },
-        PartitionStart { size: u64 },
+        FlashStart {
+            total_bytes: u64,
+            partitions: usize,
+        },
+        PartitionStart {
+            uncompressed_size: u64,
+            transfer_size: u64,
+        },
     }
 
-    struct Collector(std::sync::Mutex<Vec<Recorded>>);
+    struct Collector(Mutex<Vec<Recorded>>);
 
     impl crate::FlashProgress for Collector {
-        fn on_event(&self, event: crate::FlashEvent<'_>) {
+        fn on_event(&self, event: FlashEvent<'_>) {
             let recorded = match event {
-                crate::FlashEvent::FlashStart {
+                FlashEvent::FlashStart {
                     total_bytes,
                     partitions,
                 } => Recorded::FlashStart {
                     total_bytes,
                     partitions,
                 },
-                crate::FlashEvent::PartitionStart { size, .. } => Recorded::PartitionStart { size },
+                FlashEvent::PartitionStart {
+                    uncompressed_size,
+                    transfer_size,
+                    ..
+                } => Recorded::PartitionStart {
+                    uncompressed_size,
+                    transfer_size,
+                },
                 _ => return,
             };
             self.0.lock().unwrap().push(recorded);
         }
     }
 
-    static COLLECTOR: Collector = Collector(std::sync::Mutex::new(Vec::new()));
-
-    let _guard = crate::progress::TEST_MUTEX
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-
-    // Sizes unique to this test, as other tests may report to the global
-    // progress reporter concurrently
     let boot = b"FLASH START BOOT IMAGE";
     let image: Vec<u8> = (0..123_457u32).map(|i| (i % 251) as u8).collect();
     let (vendor_lz4, _) = lz4_compress(&image);
@@ -689,39 +690,36 @@ fn test_execute_reports_flash_start() {
         ("orphan.img", b"NOT IN PIT"),
     ]);
 
-    COLLECTOR.0.lock().unwrap().clear();
-    crate::progress::set_progress(&COLLECTOR);
-    let res = futures::executor::block_on(async {
+    let collector = Arc::new(Collector(Mutex::new(Vec::new())));
+    futures::executor::block_on(crate::with_progress(Arc::clone(&collector), async {
         let session = mock_session(MockBackend::new()).await;
         FlashRequest::new()
             .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
             .skip(&["DTBO"])
             .run(session)
             .await
-    });
-    crate::progress::clear_progress();
-    res.unwrap();
+    }))
+    .unwrap();
 
     // Skipped and orphan images are not counted, and LZ4 images count with
-    // their uncompressed size
-    let events = COLLECTOR.0.lock().unwrap();
-    let start = events
-        .iter()
-        .position(|e| {
-            *e == Recorded::FlashStart {
+    // their uncompressed size in FlashStart while reporting both sizes in PartitionStart
+    assert_eq!(
+        *collector.0.lock().unwrap(),
+        [
+            Recorded::FlashStart {
                 total_bytes: (boot.len() + image.len()) as u64,
                 partitions: 2,
-            }
-        })
-        .unwrap_or_else(|| panic!("no matching FlashStart: {:?}", *events));
-    for size in [boot.len(), image.len()] {
-        let size = size as u64;
-        assert!(
-            events[start..].contains(&Recorded::PartitionStart { size }),
-            "no PartitionStart of {size} bytes after FlashStart: {:?}",
-            *events
-        );
-    }
+            },
+            Recorded::PartitionStart {
+                uncompressed_size: boot.len() as u64,
+                transfer_size: boot.len() as u64,
+            },
+            Recorded::PartitionStart {
+                uncompressed_size: image.len() as u64,
+                transfer_size: vendor_lz4.len() as u64,
+            },
+        ]
+    );
 }
 
 /// Summarizes the images of a prepared flash for comparisons.

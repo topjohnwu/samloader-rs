@@ -885,37 +885,26 @@ mod tests {
 
     #[test]
     fn test_session_reports_lifecycle_events() {
-        // Other tests may report events at the same time, so only events
-        // from this test's thread are recorded
-        struct Recorder(std::thread::ThreadId, std::sync::Mutex<Vec<String>>);
+        use std::sync::{Arc, Mutex};
+
+        struct Recorder(Mutex<Vec<String>>);
 
         impl crate::FlashProgress for Recorder {
             fn on_event(&self, event: FlashEvent<'_>) {
-                if std::thread::current().id() == self.0 {
-                    self.1.lock().unwrap().push(format!("{event:?}"));
-                }
+                self.0.lock().unwrap().push(format!("{event:?}"));
             }
         }
 
-        let _guard = crate::progress::TEST_MUTEX
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
-        let recorder = Box::leak(Box::new(Recorder(
-            std::thread::current().id(),
-            Default::default(),
-        )));
-        crate::progress::set_progress(recorder);
-        let res = futures::executor::block_on(async {
+        let recorder = Arc::new(Recorder(Mutex::default()));
+        futures::executor::block_on(crate::with_progress(Arc::clone(&recorder), async {
             let mut session = mock_session(MockBackend::new()).await;
             session.nand_erase().await?;
             session.finish(RebootMode::Download).await
-        });
-        crate::progress::clear_progress();
-        res.unwrap();
+        }))
+        .unwrap();
 
         assert_eq!(
-            *recorder.1.lock().unwrap(),
+            *recorder.0.lock().unwrap(),
             [
                 "HandshakeStart",
                 "HandshakeEnd",

@@ -12,7 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+
+use std::cell::RefCell;
+use std::future::Future;
+use std::sync::Arc;
+
+use crate::SalesCode;
 use crate::compat::{MaybeSend, MaybeSync};
+
+/// Reason a package entry or partition was skipped during flash resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SkipReason {
+    /// Excluded because `download-list.txt` omitted this package entry.
+    NotInDownloadList,
+    /// Ignored because no matching partition exists in the device PIT.
+    NotInPit,
+    /// Excluded by the caller's skip filter.
+    Excluded,
+}
+
+/// Non-fatal flash configuration or payload warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FlashWarning<'a> {
+    /// Skip targets were supplied when no partitions are being flashed.
+    UnusedSkipTargets,
+    /// Disabling dm-verity was requested when no partitions are being flashed.
+    UnusedDisableVerity,
+    /// Disabling AVB verification was requested when no partitions are being flashed.
+    UnusedDisableVerification,
+    /// Target vbmeta or boot payload is smaller than a vbmeta header, so AVB
+    /// flags were left unchanged.
+    VbmetaTooSmall {
+        /// Name of the partition whose payload was too small.
+        partition: &'a str,
+    },
+    /// AVB flags were requested, but no vbmeta or boot partition is being flashed.
+    NoVbmetaFlashed,
+}
 
 /// Events reported by the crate, from connecting to a device to flashing and
 /// verifying firmware.
@@ -49,12 +88,39 @@ pub enum FlashEvent<'a> {
         /// The number of erased sectors reported by the device.
         sectors: u32,
     },
+    /// Flashing the local PIT to the device has started.
+    PitFlashStart,
+    /// Flashing the local PIT completed successfully.
+    PitFlashEnd,
+    /// Downloading the device's PIT has started.
+    PitDownloadStart,
+    /// Setting the device sales code (CSC).
+    SalesCodeSet(SalesCode),
+    /// Checking available super partition size on the device.
+    SuperSizeCheckStart,
+    /// A partition or package entry was skipped.
+    PartitionSkipped {
+        /// Name of the skipped partition or file.
+        name: &'a str,
+        /// Why the partition or entry was skipped.
+        reason: SkipReason,
+    },
+    /// AVB flags were rewritten in a vbmeta struct.
+    VbmetaRewritten {
+        /// Name of the partition whose vbmeta struct was patched.
+        partition: &'a str,
+        /// Byte offset within the partition payload where the vbmeta header starts.
+        offset: u64,
+    },
+    /// Non-fatal flash configuration or payload warning.
+    Warning(FlashWarning<'a>),
     /// Flashing partitions is about to begin, after the flash has been resolved
     /// against the device's PIT. Reported once per flash, before the first
     /// [`PartitionStart`](Self::PartitionStart).
     FlashStart {
         /// Total uncompressed size in bytes of all partitions to be flashed, the
-        /// sum of the sizes reported by each [`PartitionStart`](Self::PartitionStart).
+        /// sum of `uncompressed_size` reported by each
+        /// [`PartitionStart`](Self::PartitionStart).
         total_bytes: u64,
         /// Number of partitions to be flashed.
         partitions: usize,
@@ -63,8 +129,11 @@ pub enum FlashEvent<'a> {
     PartitionStart {
         /// Name of the partition being flashed.
         name: &'a str,
-        /// Size of the partition payload in bytes.
-        size: u64,
+        /// Uncompressed size of the partition image in bytes.
+        uncompressed_size: u64,
+        /// Byte count transferred over USB for this partition (compressed when
+        /// LZ4 passthrough is active, uncompressed otherwise).
+        transfer_size: u64,
     },
     /// Partition flashing completed successfully.
     PartitionEnd(&'a str),
@@ -85,27 +154,20 @@ pub enum FlashEvent<'a> {
 
 /// A trait for reporting partition flash/upload progress and status messages.
 ///
-/// Besides progress and lifecycle events, reporters also receive the crate's log
-/// and diagnostic messages. This is deliberate: frontends such as a web app can
-/// show them in their own UI, which the `log` crate makes difficult on WASM as
-/// its loggers must be `Send + Sync` and cannot hold JavaScript callbacks.
+/// Besides progress and lifecycle events, reporters also receive the crate's
+/// diagnostic warnings and verbose logs via [`eprintln`](Self::eprintln).
+/// This is deliberate: frontends such as a web app can show them in their own
+/// UI, which the `log` crate makes difficult on WASM as its loggers must be
+/// `Send + Sync` and cannot hold JavaScript callbacks.
 ///
 /// Implementations must be `Send + Sync` on non-WASM targets. On WASM, these
 /// bounds are lifted so implementations can hold JavaScript values.
 pub trait FlashProgress: MaybeSend + MaybeSync {
-    /// Sets the total length of the progress (in bytes).
-    fn set_length(&self, _len: u64) {}
-
     /// Increments the progress by the specified number of bytes.
     fn inc(&self, _bytes: u64) {}
 
-    /// Prints a standard log or status message.
-    fn println(&self, _msg: &str) {}
-
-    /// Prints a diagnostic or error message. Defaults to [`println`](Self::println).
-    fn eprintln(&self, msg: &str) {
-        self.println(msg);
-    }
+    /// Prints a diagnostic warning or verbose log message.
+    fn eprintln(&self, _msg: &str) {}
 
     /// Returns whether verbose messages are shown. Used to skip collecting
     /// diagnostics that are expensive to obtain (e.g. USB string descriptors).
@@ -119,89 +181,149 @@ pub trait FlashProgress: MaybeSend + MaybeSync {
 
 impl FlashProgress for () {}
 
+impl<P: FlashProgress + ?Sized> FlashProgress for Arc<P> {
+    fn inc(&self, bytes: u64) {
+        (**self).inc(bytes);
+    }
+
+    fn eprintln(&self, msg: &str) {
+        (**self).eprintln(msg);
+    }
+
+    fn is_verbose(&self) -> bool {
+        (**self).is_verbose()
+    }
+
+    fn on_event(&self, event: FlashEvent<'_>) {
+        (**self).on_event(event);
+    }
+}
+
+thread_local! {
+    static SCOPED_PROGRESS: RefCell<Option<Arc<dyn FlashProgress>>> = const { RefCell::new(None) };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-static GLOBAL_PROGRESS: std::sync::RwLock<Option<&'static dyn FlashProgress>> =
+static GLOBAL_PROGRESS: std::sync::RwLock<Option<Arc<dyn FlashProgress>>> =
     std::sync::RwLock::new(None);
 
 // Reporters are not required to be `Sync` on WASM, so they cannot be stored in
-// a static. Instead, each thread has its own reporter.
+// a static. Instead, each thread has its own fallback reporter.
 #[cfg(target_arch = "wasm32")]
 thread_local! {
-    static GLOBAL_PROGRESS: std::cell::Cell<Option<&'static dyn FlashProgress>> =
-        const { std::cell::Cell::new(None) };
+    static GLOBAL_PROGRESS: RefCell<Option<Arc<dyn FlashProgress>>> = const { RefCell::new(None) };
 }
 
-/// Sets the global progress reporter.
+/// Sets the fallback progress reporter used when no [`with_progress`] scope is active.
 ///
-/// The reporter is global rather than passed to each operation, so progress can be
-/// reported from anywhere in the crate, down to individual USB transfers. This
-/// assumes a single flash at a time per process. On WASM, the reporter is only
-/// active on the calling thread, allowing one flash per thread.
-pub fn set_progress(progress: &'static dyn FlashProgress) {
-    replace_progress(Some(progress));
+/// The reporter is active process-wide on native targets and thread-locally on
+/// WebAssembly. Prefer [`with_progress`] when isolating concurrent operations.
+pub fn set_progress(progress: impl FlashProgress + 'static) {
+    replace_progress(Some(Arc::new(progress)));
 }
 
-/// Clears the global progress reporter, reverting to no-op.
+/// Clears the fallback progress reporter, reverting to no-op.
 pub fn clear_progress() {
     replace_progress(None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn replace_progress(progress: Option<&'static dyn FlashProgress>) {
-    let mut lock = GLOBAL_PROGRESS.write().unwrap();
-    *lock = progress;
+fn replace_progress(progress: Option<Arc<dyn FlashProgress>>) {
+    let _old = {
+        let mut lock = GLOBAL_PROGRESS.write().unwrap();
+        std::mem::replace(&mut *lock, progress)
+    };
 }
 
 #[cfg(target_arch = "wasm32")]
-fn replace_progress(progress: Option<&'static dyn FlashProgress>) {
-    GLOBAL_PROGRESS.set(progress);
+fn replace_progress(progress: Option<Arc<dyn FlashProgress>>) {
+    let _old = GLOBAL_PROGRESS.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), progress));
 }
 
-/// Invokes a closure with a reference to the active global progress reporter,
-/// falling back to a no-op reporter if none is configured.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_progress<R>(f: impl FnOnce(&dyn FlashProgress) -> R) -> R {
-    let progress = GLOBAL_PROGRESS.read().ok().and_then(|guard| *guard);
-    match progress {
-        Some(p) => f(p),
-        None => f(&()),
+struct ProgressGuard(Option<Arc<dyn FlashProgress>>);
+
+impl ProgressGuard {
+    fn enter(progress: Arc<dyn FlashProgress>) -> Self {
+        let prev = SCOPED_PROGRESS.with(|cell| cell.borrow_mut().replace(progress));
+        Self(prev)
     }
 }
 
-/// Invokes a closure with a reference to the active global progress reporter,
-/// falling back to a no-op reporter if none is configured.
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn with_progress<R>(f: impl FnOnce(&dyn FlashProgress) -> R) -> R {
-    match GLOBAL_PROGRESS.get() {
-        Some(p) => f(p),
-        None => f(&()),
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        let _old = SCOPED_PROGRESS
+            .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), self.0.take()));
     }
 }
 
-/// Sets the total length of the active progress (in bytes).
-pub(crate) fn set_length(len: u64) {
-    with_progress(|p| p.set_length(len));
+/// Runs `future` with `progress` active during every poll.
+///
+/// Spawned tasks or threads do not inherit this scope and fall back to
+/// [`set_progress`].
+pub fn with_progress<F: Future>(
+    progress: impl FlashProgress + 'static,
+    future: F,
+) -> impl Future<Output = F::Output> {
+    let progress: Arc<dyn FlashProgress> = Arc::new(progress);
+    async move {
+        let mut future = std::pin::pin!(future);
+        futures::future::poll_fn(|cx| {
+            let _guard = ProgressGuard::enter(Arc::clone(&progress));
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
+fn current_progress() -> Option<Arc<dyn FlashProgress>> {
+    if let Some(p) = SCOPED_PROGRESS
+        .try_with(|cell| cell.borrow().clone())
+        .ok()
+        .flatten()
+    {
+        return Some(p);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        GLOBAL_PROGRESS
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        GLOBAL_PROGRESS
+            .try_with(|cell| cell.borrow().clone())
+            .ok()
+            .flatten()
+    }
+}
+
+/// Invokes a closure with a reference to the active progress reporter,
+/// falling back to a no-op reporter if none is configured.
+fn with_active_progress<R>(f: impl FnOnce(&dyn FlashProgress) -> R) -> R {
+    match current_progress() {
+        Some(p) => f(&*p),
+        None => f(&()),
+    }
 }
 
 /// Increments the active progress by the specified number of bytes.
 pub(crate) fn inc(bytes: u64) {
-    with_progress(|p| p.inc(bytes));
-}
-
-/// Prints a standard message through the active progress reporter.
-pub(crate) fn println(msg: &str) {
-    with_progress(|p| p.println(msg));
+    with_active_progress(|p| p.inc(bytes));
 }
 
 /// Prints a diagnostic or warning message through the active progress reporter.
 #[cfg_attr(not(real_backend), allow(dead_code))]
 pub(crate) fn eprintln(msg: &str) {
-    with_progress(|p| p.eprintln(msg));
+    with_active_progress(|p| p.eprintln(msg));
 }
 
 /// Prints a verbose message through the active progress reporter.
 pub(crate) fn println_verbose<S: AsRef<str>>(f: impl FnOnce() -> S) {
-    with_progress(|p| {
+    with_active_progress(|p| {
         if p.is_verbose() {
             p.eprintln(f().as_ref());
         }
@@ -211,13 +333,10 @@ pub(crate) fn println_verbose<S: AsRef<str>>(f: impl FnOnce() -> S) {
 /// Returns whether verbose messages are shown through the active progress reporter.
 #[cfg(feature = "rusb")]
 pub(crate) fn is_verbose() -> bool {
-    with_progress(|p| p.is_verbose())
+    with_active_progress(|p| p.is_verbose())
 }
 
 /// Dispatches a flashing lifecycle event through the active progress reporter.
 pub(crate) fn on_event(event: FlashEvent<'_>) {
-    with_progress(|p| p.on_event(event));
+    with_active_progress(|p| p.on_event(event));
 }
-
-#[cfg(test)]
-pub(crate) static TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());

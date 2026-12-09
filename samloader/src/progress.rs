@@ -15,48 +15,30 @@
 // limitations under the License.
 
 use indicatif::{ProgressBar, ProgressStyle};
-use samloader_odin::{FlashEvent, FlashProgress, set_progress};
+use samloader_odin::{FlashEvent, FlashProgress, FlashWarning, SkipReason, set_progress};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const PROGRESS_TEMPLATE: &str =
     "{msg}\n[{elapsed_precise}] [{bar:40}] {bytes}/{total_bytes} ({bytes_per_sec}) [{eta_precise}]";
 
-static PROGRESS: CliProgress = CliProgress::new();
-
 /// Initializes and registers the global CLI progress reporter.
 pub(crate) fn init(verbose: bool) {
-    PROGRESS.verbose.store(verbose, Ordering::Relaxed);
-    set_progress(&PROGRESS);
+    set_progress(CliProgress::new(verbose));
 }
 
 /// Reports library progress and diagnostics on the terminal, drawing a
 /// progress bar while a partition is flashed or verified.
 pub(crate) struct CliProgress {
     progress_bar: Mutex<Option<ProgressBar>>,
-    verbose: AtomicBool,
+    verbose: bool,
 }
 
 impl CliProgress {
-    const fn new() -> Self {
+    fn new(verbose: bool) -> Self {
         Self {
             progress_bar: Mutex::new(None),
-            verbose: AtomicBool::new(false),
-        }
-    }
-}
-
-impl FlashProgress for CliProgress {
-    fn set_length(&self, len: u64) {
-        if let Some(pb) = &*self.progress_bar.lock().unwrap() {
-            pb.set_length(len);
-        }
-    }
-
-    fn inc(&self, bytes: u64) {
-        if let Some(pb) = &*self.progress_bar.lock().unwrap() {
-            pb.inc(bytes);
+            verbose,
         }
     }
 
@@ -65,6 +47,14 @@ impl FlashProgress for CliProgress {
             pb.println(msg);
         } else {
             println!("{}", msg);
+        }
+    }
+}
+
+impl FlashProgress for CliProgress {
+    fn inc(&self, bytes: u64) {
+        if let Some(pb) = &*self.progress_bar.lock().unwrap() {
+            pb.inc(bytes);
         }
     }
 
@@ -76,7 +66,7 @@ impl FlashProgress for CliProgress {
     }
 
     fn is_verbose(&self) -> bool {
-        self.verbose.load(Ordering::Relaxed)
+        self.verbose
     }
 
     fn on_event(&self, event: FlashEvent<'_>) {
@@ -99,13 +89,58 @@ impl FlashProgress for CliProgress {
                 "Storage erased successfully ({} sectors)\n",
                 sectors
             )),
-            FlashEvent::PartitionStart { name, size } => {
+            FlashEvent::PitFlashStart => self.println("Flashing PIT"),
+            FlashEvent::PitFlashEnd => self.println("PIT flash successful\n"),
+            FlashEvent::PitDownloadStart => self.println("Downloading device's PIT file"),
+            FlashEvent::SalesCodeSet(code) => {
+                self.println(&format!("Setting device sales code to {code}..."))
+            }
+            FlashEvent::SuperSizeCheckStart => {
+                self.println("Checking available super partition size...")
+            }
+            FlashEvent::PartitionSkipped { name, reason } => match reason {
+                SkipReason::NotInDownloadList => {
+                    self.println(&format!("Skipping {name} (not in download-list.txt)"))
+                }
+                SkipReason::NotInPit => self.println(&format!(
+                    "Skipping orphan file \"{name}\" (no matching partition in PIT)"
+                )),
+                SkipReason::Excluded => {
+                    self.println(&format!("Skipping {name} (excluded by skip filter)"))
+                }
+                _ => self.println(&format!("Skipping {name}")),
+            },
+            FlashEvent::VbmetaRewritten { partition, offset } => self.println(&format!(
+                "Rewriting {partition} vbmeta struct at offset: {offset}"
+            )),
+            FlashEvent::Warning(warning) => match warning {
+                FlashWarning::UnusedSkipTargets => {
+                    self.println("Warning: skip targets ignored when no partitions are flashed")
+                }
+                FlashWarning::UnusedDisableVerity => self.println(
+                    "Warning: disable-verity option ignored when no partitions are flashed",
+                ),
+                FlashWarning::UnusedDisableVerification => self.println(
+                    "Warning: disable-verification option ignored when no partitions are flashed",
+                ),
+                FlashWarning::VbmetaTooSmall { partition } => self.println(&format!(
+                    "Warning: {partition} is smaller than a vbmeta header, AVB flags left unchanged"
+                )),
+                FlashWarning::NoVbmetaFlashed => self
+                    .println("Warning: no vbmeta image is being flashed, AVB flags left unchanged"),
+                _ => {}
+            },
+            FlashEvent::PartitionStart {
+                name,
+                transfer_size,
+                ..
+            } => {
                 let pb = ProgressBar::no_length()
                     .with_style(ProgressStyle::with_template(PROGRESS_TEMPLATE).unwrap());
                 pb.enable_steady_tick(Duration::from_secs(1));
                 pb.set_message(format!("Flashing {}", name));
-                if size > 0 {
-                    pb.set_length(size);
+                if transfer_size > 0 {
+                    pb.set_length(transfer_size);
                 }
                 *self.progress_bar.lock().unwrap() = Some(pb);
             }

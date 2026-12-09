@@ -14,14 +14,17 @@
 
 //! Progress and log event forwarding to JavaScript.
 
+#![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
+
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use js_sys::Function;
-use samloader_odin::{FlashEvent, FlashProgress, set_progress};
+use samloader_odin::{FlashEvent, FlashProgress, FlashWarning, SkipReason, set_progress};
 use wasm_bindgen::prelude::*;
 
 thread_local! {
-    static PROGRESS: &'static WebProgress = Box::leak(Box::new(WebProgress::new()));
+    static PROGRESS: Arc<WebProgress> = Arc::new(WebProgress::new());
 }
 
 struct WebProgress {
@@ -134,19 +137,14 @@ impl WebProgress {
 }
 
 impl FlashProgress for WebProgress {
-    fn set_length(&self, len: u64) {
-        self.total_bytes.set(len);
-        self.current_bytes.set(0);
-        if self.last_percent.get() != Some(0) {
-            self.last_percent.set(None);
-            self.emit_progress(true);
-        }
-    }
-
     fn inc(&self, bytes: u64) {
         self.current_bytes.set(self.current_bytes.get() + bytes);
         self.flash.sent.set(self.flash.sent.get() + bytes);
         self.emit_progress(false);
+    }
+
+    fn eprintln(&self, msg: &str) {
+        self.send_log(msg);
     }
 
     fn on_event(&self, event: FlashEvent<'_>) {
@@ -186,6 +184,67 @@ impl FlashProgress for WebProgress {
             FlashEvent::EraseEnd { sectors } => {
                 self.send_log(&format!("USERDATA partition erased ({sectors} sectors)."));
             }
+            FlashEvent::PitFlashStart => {
+                self.send_log("Flashing PIT...");
+            }
+            FlashEvent::PitFlashEnd => {
+                self.send_log("PIT flash successful.");
+            }
+            FlashEvent::PitDownloadStart => {
+                self.send_log("Downloading device's PIT file...");
+            }
+            FlashEvent::SalesCodeSet(code) => {
+                self.send_log(&format!("Setting device sales code to {code}..."));
+            }
+            FlashEvent::SuperSizeCheckStart => {
+                self.send_log("Checking available super partition size...");
+            }
+            FlashEvent::PartitionSkipped { name, reason } => {
+                let msg = match reason {
+                    SkipReason::NotInDownloadList => {
+                        format!("Skipping {name} (not in download-list.txt)")
+                    }
+                    SkipReason::NotInPit => {
+                        format!("Skipping orphan file \"{name}\" (no matching partition in PIT)")
+                    }
+                    SkipReason::Excluded => {
+                        format!("Skipping {name} (excluded by skip filter)")
+                    }
+                    _ => format!("Skipping {name}"),
+                };
+                self.send_log(&msg);
+            }
+            FlashEvent::VbmetaRewritten { partition, offset } => {
+                self.send_log(&format!(
+                    "Rewriting {partition} vbmeta struct at offset: {offset}"
+                ));
+            }
+            FlashEvent::Warning(warning) => match warning {
+                FlashWarning::UnusedSkipTargets => {
+                    self.send_log("Warning: skip targets ignored when no partitions are flashed");
+                }
+                FlashWarning::UnusedDisableVerity => {
+                    self.send_log(
+                        "Warning: disable-verity option ignored when no partitions are flashed",
+                    );
+                }
+                FlashWarning::UnusedDisableVerification => {
+                    self.send_log(
+                        "Warning: disable-verification option ignored when no partitions are flashed",
+                    );
+                }
+                FlashWarning::VbmetaTooSmall { partition } => {
+                    self.send_log(&format!(
+                        "Warning: {partition} is smaller than a vbmeta header, AVB flags left unchanged"
+                    ));
+                }
+                FlashWarning::NoVbmetaFlashed => {
+                    self.send_log(
+                        "Warning: no vbmeta image is being flashed, AVB flags left unchanged",
+                    );
+                }
+                _ => {}
+            },
             FlashEvent::FlashStart {
                 total_bytes,
                 partitions,
@@ -198,14 +257,18 @@ impl FlashProgress for WebProgress {
                 flash.count.set(partitions);
                 flash.sent.set(0);
             }
-            FlashEvent::PartitionStart { name, size } => {
-                self.flash.current.set(size);
+            FlashEvent::PartitionStart {
+                name,
+                uncompressed_size,
+                transfer_size,
+            } => {
+                self.flash.current.set(uncompressed_size);
                 self.flash.index.set(self.flash.index.get() + 1);
                 *self.current_partition.borrow_mut() = name.to_string();
                 self.current_bytes.set(0);
-                self.total_bytes.set(size);
+                self.total_bytes.set(transfer_size);
                 self.last_percent.set(None);
-                self.send_log(&format!("Flashing {name} ({size} bytes)..."));
+                self.send_log(&format!("Flashing {name} ({uncompressed_size} bytes)..."));
                 self.emit_progress(true);
             }
             FlashEvent::PartitionEnd(name) => {
@@ -238,10 +301,6 @@ impl FlashProgress for WebProgress {
         }
     }
 
-    fn println(&self, msg: &str) {
-        self.send_log(msg);
-    }
-
     fn is_verbose(&self) -> bool {
         self.verbose.get()
     }
@@ -250,21 +309,22 @@ impl FlashProgress for WebProgress {
 /// Registers the thread-local JavaScript callback for receiving log and progress notifications.
 #[wasm_bindgen]
 pub fn set_progress_callback(log_cb: Function) {
-    let progress = PROGRESS.with(|&p| p);
-    *progress.log_cb.borrow_mut() = Some(log_cb);
-    set_progress(progress);
+    PROGRESS.with(|p| {
+        *p.log_cb.borrow_mut() = Some(log_cb);
+        set_progress(Arc::clone(p));
+    });
 }
 
 /// Sets whether verbose log messages are emitted by the active progress reporter.
 #[wasm_bindgen]
 pub fn set_verbose(verbose: bool) {
-    PROGRESS.with(|&p| p.verbose.set(verbose));
+    PROGRESS.with(|p| p.verbose.set(verbose));
 }
 
 pub(crate) fn is_verbose() -> bool {
-    PROGRESS.with(|&p| p.verbose.get())
+    PROGRESS.with(|p| p.verbose.get())
 }
 
 pub(crate) fn emit_log(msg: &str) {
-    PROGRESS.with(|&p| p.send_log(msg));
+    PROGRESS.with(|p| p.send_log(msg));
 }

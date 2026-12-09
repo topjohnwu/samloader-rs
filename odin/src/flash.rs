@@ -20,7 +20,7 @@ use crate::firmware::avb;
 use crate::firmware::{
     FirmwareImage, FirmwareReaders, ImageSource, PackageIndex, normalize_basename,
 };
-use crate::progress::{self, FlashEvent};
+use crate::progress::{self, FlashEvent, FlashWarning, SkipReason};
 use crate::session::{OdinSession, RebootMode, SalesCode};
 use futures::io::{AsyncRead, AsyncSeek, AsyncSeekExt, Cursor};
 use samloader_pit::{PitData, PitEntry};
@@ -80,17 +80,13 @@ impl FlashOptions {
     /// Warns about options that only apply when partitions are flashed.
     fn warn_unused(&self) {
         if !self.skip.is_empty() {
-            progress::println("Warning: skip targets ignored when no partitions are flashed");
+            progress::on_event(FlashEvent::Warning(FlashWarning::UnusedSkipTargets));
         }
         if self.vbmeta_flags & avb::AVB_VBMETA_IMAGE_FLAGS_HASHTREE_DISABLED != 0 {
-            progress::println(
-                "Warning: disable-verity option ignored when no partitions are flashed",
-            );
+            progress::on_event(FlashEvent::Warning(FlashWarning::UnusedDisableVerity));
         }
         if self.vbmeta_flags & avb::AVB_VBMETA_IMAGE_FLAGS_VERIFICATION_DISABLED != 0 {
-            progress::println(
-                "Warning: disable-verification option ignored when no partitions are flashed",
-            );
+            progress::on_event(FlashEvent::Warning(FlashWarning::UnusedDisableVerification));
         }
     }
 }
@@ -467,6 +463,15 @@ struct FirmwarePartitionPayload<'a> {
 }
 
 impl FirmwarePartitionPayload<'_> {
+    /// Returns the number of bytes transferred over USB for this payload.
+    fn transfer_size(&self, session: &OdinSession) -> u64 {
+        match &self.image.lz4_header {
+            None => self.image.size(),
+            Some(header) if session.accepts_lz4_blocks(header.block_max_size) => self.image.size(),
+            Some(header) => header.content_size,
+        }
+    }
+
     /// Streams the image to its partition, passing LZ4 blocks through when the
     /// device accepts them and decompressing them on the fly otherwise. Read
     /// errors are reported with `display_name`.
@@ -485,17 +490,14 @@ impl FirmwarePartitionPayload<'_> {
         let mut reader = image.open(readers).await.map_err(read_error)?;
         let sent = match &image.lz4_header {
             None => {
-                progress::set_length(image.size());
                 let slices = image.slices(&mut reader, OdinSession::MAX_SLICE_SIZE);
                 session.send_partition(self.pit_entry, slices).await
             }
             Some(header) if session.accepts_lz4_blocks(header.block_max_size) => {
-                progress::set_length(image.size());
                 let slices = image.compressed_slices(&mut reader, OdinSession::MAX_SLICE_SIZE);
                 session.send_lz4_partition(self.pit_entry, slices).await
             }
-            Some(header) => {
-                progress::set_length(header.content_size);
+            Some(_) => {
                 let slices = image.decompressed_slices(&mut reader, OdinSession::MAX_SLICE_SIZE);
                 session.send_partition(self.pit_entry, slices).await
             }
@@ -540,12 +542,12 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
             self.resolve(&pit_data, false).await?;
             self.prepare_device(&mut session).await?;
 
-            progress::println("Flashing PIT");
+            progress::on_event(FlashEvent::PitFlashStart);
             session.send_pit_info(pit_bytes).await?;
-            progress::println("PIT flash successful\n");
+            progress::on_event(FlashEvent::PitFlashEnd);
         }
 
-        progress::println("Downloading device's PIT file");
+        progress::on_event(FlashEvent::PitDownloadStart);
         let pit_buffer = session.receive_pit_info().await?;
         let device_pit = PitData::from_bytes(&pit_buffer).map_err(FlashError::PitUnpackFailed)?;
         let plan = self.resolve(&device_pit, true).await?;
@@ -561,7 +563,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
     /// to the device.
     async fn prepare_device(&self, session: &mut OdinSession) -> Result<(), FlashError> {
         if let Some(sales_code) = self.sales_code {
-            progress::println(&format!("Setting device sales code to {}...", sales_code));
+            progress::on_event(FlashEvent::SalesCodeSet(sales_code));
             session.set_sales_code(sales_code).await?;
         }
         if self.options.erase {
@@ -591,10 +593,10 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                     }
                     None => {
                         if report {
-                            progress::println(&format!(
-                                "Skipping orphan file \"{}\" (no matching partition in PIT)",
-                                planned.display_name
-                            ));
+                            progress::on_event(FlashEvent::PartitionSkipped {
+                                name: &planned.display_name,
+                                reason: SkipReason::NotInPit,
+                            });
                         }
                         continue;
                     }
@@ -623,10 +625,10 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         unique_candidates.retain(|(pit_entry, _)| {
             if skipped_ids.contains(&pit_entry.partition_id) {
                 if report {
-                    progress::println(&format!(
-                        "Skipping {} (excluded by skip filter)",
-                        pit_entry.partition_name
-                    ));
+                    progress::on_event(FlashEvent::PartitionSkipped {
+                        name: &pit_entry.partition_name,
+                        reason: SkipReason::Excluded,
+                    });
                 }
                 false
             } else {
@@ -703,20 +705,19 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                 avb::rewrite_vbmeta(&mut data, vbmeta_flags, in_footer).map_err(rewrite_err)?
             else {
                 if report {
-                    progress::println(&format!(
-                        "Warning: {} is smaller than a vbmeta header, AVB flags left unchanged",
-                        name
-                    ));
+                    progress::on_event(FlashEvent::Warning(FlashWarning::VbmetaTooSmall {
+                        partition: name,
+                    }));
                 }
                 rewritten = true;
                 continue;
             };
 
             if report {
-                progress::println(&format!(
-                    "Rewriting {} vbmeta struct at offset: {}",
-                    name, offset
-                ));
+                progress::on_event(FlashEvent::VbmetaRewritten {
+                    partition: name,
+                    offset,
+                });
             }
             planned.image = FirmwareImage {
                 source: ImageSource::Memory(data),
@@ -726,9 +727,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         }
 
         if !rewritten && report {
-            progress::println(
-                "Warning: no vbmeta image is being flashed, AVB flags left unchanged",
-            );
+            progress::on_event(FlashEvent::Warning(FlashWarning::NoVbmetaFlashed));
         }
 
         Ok(())
@@ -793,7 +792,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
             } else {
                 0
             };
-            progress::println("Checking available super partition size...");
+            progress::on_event(FlashEvent::SuperSizeCheckStart);
             session
                 .check_super_size(check_size)
                 .await
@@ -803,11 +802,13 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         for (planned, index) in plan.payloads.into_iter().zip(plan.image_indices) {
             let name = planned.pit_entry.partition_name.as_str();
             let display_name = &self.images[index].display_name;
-            let partition_size = planned.image.uncompressed_size();
+            let uncompressed_size = planned.image.uncompressed_size();
+            let transfer_size = planned.transfer_size(&session);
 
             progress::on_event(FlashEvent::PartitionStart {
                 name,
-                size: partition_size,
+                uncompressed_size,
+                transfer_size,
             });
 
             if let Err(e) = planned
