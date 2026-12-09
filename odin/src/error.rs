@@ -19,14 +19,6 @@ use thiserror::Error;
 #[derive(Error, Debug)]
 #[non_exhaustive]
 pub enum OdinError {
-    /// Failed to send the handshake query.
-    #[error("Failed to send handshake: {0}")]
-    HandshakeSendFailed(#[source] TransportError),
-
-    /// Failed to receive the handshake response.
-    #[error("Failed to receive handshake response: {0}")]
-    HandshakeReceiveFailed(#[source] TransportError),
-
     /// Handshake response did not match the expected greeting.
     #[error("Unexpected handshake response!\nExpected: \"{expected}\"\nReceived: \"{received}\"")]
     HandshakeMismatch {
@@ -35,40 +27,6 @@ pub enum OdinError {
         /// The actually received response string.
         received: String,
     },
-
-    /// Received an unexpected handshake format.
-    #[error("Unexpected handshake response!")]
-    UnexpectedHandshake,
-
-    /// Failed to receive a protocol packet.
-    #[error("Failed to receive packet: {0}")]
-    ReceivePacketFailed(#[source] TransportError),
-
-    /// Failed to send a protocol command.
-    #[error("Failed to send command: {0}")]
-    SendCommandFailed(#[source] TransportError),
-
-    /// Packet response type was not what was expected.
-    #[error("Response type mismatch! Expected: {expected}, Received: {received}")]
-    ResponseTypeMismatch {
-        /// The expected packet response type ID.
-        expected: u32,
-        /// The actually received packet response type ID.
-        received: u32,
-    },
-
-    /// Chunk index received from device did not match what we expected to send.
-    #[error("Expected chunk index: {expected} Received: {received}")]
-    ChunkIndexMismatch {
-        /// The expected chunk index.
-        expected: usize,
-        /// The actually received chunk index.
-        received: u32,
-    },
-
-    /// Failed to receive response for a sent chunk.
-    #[error("Failed to receive chunk response: {0}")]
-    ChunkResponseReceiveFailed(#[source] Box<OdinError>),
 
     /// An error reported by the Samsung LOKE bootloader.
     #[error("{0}")]
@@ -87,7 +45,7 @@ pub enum OdinError {
         max: usize,
     },
 
-    /// A response packet from the device is malformed.
+    /// A response packet from the device is malformed or unexpected.
     #[error("{0}")]
     InvalidResponse(String),
 
@@ -134,21 +92,9 @@ pub enum TransportError {
     #[error("Failed to access device: {0}")]
     DeviceAccess(Box<dyn std::error::Error + Send + Sync>),
 
-    /// Failed to retrieve the configuration descriptor from the USB device.
-    #[error("Failed to retrieve config descriptor")]
-    ConfigDescriptorRetrieval,
-
-    /// Failed to find the correct interface configuration on the USB device.
-    #[error("Failed to find correct interface configuration")]
-    InterfaceConfigurationNotFound,
-
-    /// Failed to claim the USB interface.
-    #[error("Claiming interface failed!")]
-    InterfaceClaimFailed,
-
-    /// Failed to set up the USB interface.
-    #[error("Setting up interface failed!")]
-    InterfaceSetupFailed,
+    /// The device does not expose a usable USB interface.
+    #[error("No usable USB interface found on device")]
+    NoUsableInterface,
 
     /// The name does not match any USB backend enabled in this build.
     #[error("Unknown USB backend: {0}")]
@@ -185,7 +131,8 @@ impl TransportError {
 }
 
 /// Detailed error status reported by the Samsung LOKE bootloader.
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LokeError {
     /// General failure / operation aborted / buffer overflow (-1 or 0).
     #[error("LOKE returned general failure (FAIL!) [code: {0}]")]
@@ -242,7 +189,7 @@ pub enum LokeError {
 
 impl LokeError {
     /// Maps a raw 32-bit status code from LOKE into a typed [`LokeError`].
-    pub fn from_status(status_code: i32) -> Self {
+    pub(crate) fn from_status(status_code: i32) -> Self {
         match status_code {
             -2 | -20 => Self::WriteProtection,
             -3 => Self::EraseFailure,

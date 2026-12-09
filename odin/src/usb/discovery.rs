@@ -146,9 +146,7 @@ where
                 });
                 if matches!(
                     error,
-                    TransportError::DeviceNotFound
-                        | TransportError::InterfaceConfigurationNotFound
-                        | TransportError::ConfigDescriptorRetrieval
+                    TransportError::DeviceNotFound | TransportError::NoUsableInterface
                 ) {
                     error = e;
                 }
@@ -315,8 +313,11 @@ mod tests {
         async fn new(device: Self::UsbDevice) -> Result<Self, TransportError> {
             match device.2 {
                 Open::Ok => Ok(Self { pid: device.1 }),
-                Open::NoInterface => Err(TransportError::InterfaceConfigurationNotFound),
-                Open::ClaimFailed => Err(TransportError::InterfaceClaimFailed),
+                Open::NoInterface => Err(TransportError::NoUsableInterface),
+                Open::ClaimFailed => Err(TransportError::Setup(
+                    "Failed to claim USB interface".into(),
+                    Box::new(std::io::Error::other("busy")),
+                )),
             }
         }
 
@@ -369,12 +370,9 @@ mod tests {
             (VID_SAMSUNG, PID_NORMAL, Open::ClaimFailed),
             (VID_SAMSUNG, PID_PORTABLE_SSD, Open::NoInterface),
         ]);
-        assert!(matches!(res, Err(TransportError::InterfaceClaimFailed)));
+        assert!(matches!(res, Err(TransportError::Setup(..))));
 
         let res = open_normal_mode(&[(VID_SAMSUNG, PID_PORTABLE_SSD, Open::NoInterface)]);
-        assert!(matches!(
-            res,
-            Err(TransportError::InterfaceConfigurationNotFound)
-        ));
+        assert!(matches!(res, Err(TransportError::NoUsableInterface)));
     }
 }

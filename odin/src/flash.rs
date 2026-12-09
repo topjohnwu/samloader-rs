@@ -126,9 +126,9 @@ impl<P, I> FlashRequest<P, I> {
         self
     }
 
-    /// Sets an optional 3-letter CSC / Sales Code to configure on the device.
-    pub fn sales_code(mut self, sales_code: Option<&str>) -> Self {
-        self.options.sales_code = sales_code.map(str::to_owned);
+    /// Sets a 3-letter CSC / Sales Code to configure on the device.
+    pub fn sales_code(mut self, sales_code: impl Into<String>) -> Self {
+        self.options.sales_code = Some(sales_code.into());
         self
     }
 
@@ -447,6 +447,12 @@ impl<P, I> PreparedFlash<P, I> {
             }
             Target::PartitionId(_) => false,
         })
+    }
+
+    /// Returns whether a low-level NAND hardware erase of `USERDATA` was
+    /// requested, which wipes the device's data.
+    pub fn erases_userdata(&self) -> bool {
+        self.options.erase
     }
 
     fn is_empty(&self) -> bool {

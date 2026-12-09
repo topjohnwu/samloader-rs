@@ -823,7 +823,7 @@ fn test_prepare_rejects_invalid_inputs() {
         futures::executor::block_on(request.prepare()).map(|_| ())
     };
 
-    let res = prepare(FlashRequest::new().sales_code(Some("TOOLONG")));
+    let res = prepare(FlashRequest::new().sales_code("TOOLONG"));
     assert!(
         matches!(res, Err(FlashError::Odin(OdinError::InvalidSalesCode(code))) if code == "TOOLONG")
     );
@@ -1067,10 +1067,7 @@ fn test_execute_operation_order() {
             let events = backend.event_log();
             let session = mock_session(backend).await;
 
-            let mut request = FlashRequest::new()
-                .sales_code(Some("XAA"))
-                .erase(true)
-                .skip(skip);
+            let mut request = FlashRequest::new().sales_code("XAA").erase(true).skip(skip);
             if let Some(pit) = pit {
                 request = request.pit(pit);
             }
@@ -1127,7 +1124,7 @@ fn test_execute_ends_session_before_rebooting() {
 
             let packages = packages.then(|| ("AP.tar", Cursor::new(tar_bytes.as_slice())));
             let res = FlashRequest::new()
-                .sales_code(Some("XAA"))
+                .sales_code("XAA")
                 .reboot_mode(reboot_mode)
                 .packages(packages)
                 .run(session)

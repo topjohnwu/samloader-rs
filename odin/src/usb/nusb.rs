@@ -241,7 +241,7 @@ impl UsbBackend for NusbBackend {
         }
 
         if interface_index < 0 {
-            return Err(TransportError::InterfaceConfigurationNotFound);
+            return Err(TransportError::NoUsableInterface);
         }
 
         Self::print_device_info(&device);
@@ -249,13 +249,17 @@ impl UsbBackend for NusbBackend {
         let interface = handle
             .detach_and_claim_interface(interface_index as u8)
             .await
-            .map_err(|_| TransportError::InterfaceClaimFailed)?;
+            .map_err(|e| {
+                TransportError::Setup("Failed to claim USB interface".into(), Box::new(e))
+            })?;
 
         if alt_setting_index != 0 {
             interface
                 .set_alt_setting(alt_setting_index as u8)
                 .await
-                .map_err(|_| TransportError::InterfaceSetupFailed)?;
+                .map_err(|e| {
+                    TransportError::Setup("Failed to configure USB interface".into(), Box::new(e))
+                })?;
         }
 
         let ep_in = interface

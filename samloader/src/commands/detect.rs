@@ -78,7 +78,9 @@ mod tests {
 
     #[test]
     fn test_format_device_info_json() {
-        let info = DeviceInfo::parse("@#MODEL=SM-F968B;UN=C1A2B3C4;").unwrap();
+        let mut info = DeviceInfo::default();
+        info.model = Some("SM-F968B".to_string());
+        info.serial_number = Some("C1A2B3C4".to_string());
         assert_eq!(
             format_device_info_json(Some(&info)),
             "{\"modelName\":\"SM-F968B\",\"serialNumber\":\"C1A2B3C4\"}"
@@ -88,11 +90,9 @@ mod tests {
             "{\"modelName\":\"\",\"serialNumber\":\"\"}"
         );
 
-        let escaped = DeviceInfo {
-            model: Some("SM-\"X\"\\1\n".to_string()),
-            serial_number: Some("A\t\x01".to_string()),
-            ..Default::default()
-        };
+        let mut escaped = DeviceInfo::default();
+        escaped.model = Some("SM-\"X\"\\1\n".to_string());
+        escaped.serial_number = Some("A\t\x01".to_string());
         assert_eq!(
             format_device_info_json(Some(&escaped)),
             "{\"modelName\":\"SM-\\\"X\\\"\\\\1\\n\",\"serialNumber\":\"A\\t\\u0001\"}"

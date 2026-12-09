@@ -109,8 +109,11 @@ pub(crate) async fn run(
         .partitions(opened_partitions)
         .skip(&args.skip)
         .disable_verity(args.disable_verity)
-        .disable_verification(args.disable_verification)
-        .sales_code(args.csc_code.as_deref());
+        .disable_verification(args.disable_verification);
+
+    if let Some(csc) = args.csc_code {
+        request = request.sales_code(csc);
+    }
 
     if let Some(buffer) = pit_bytes {
         request = request.pit(buffer);

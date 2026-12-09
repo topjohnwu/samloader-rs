@@ -91,7 +91,7 @@ impl UsbBackend for RusbBackend {
         // device, so unrelated devices are never opened or reconfigured.
         let config_descriptor = device
             .config_descriptor(0)
-            .map_err(|_| TransportError::ConfigDescriptorRetrieval)?;
+            .map_err(|_| TransportError::NoUsableInterface)?;
 
         let mut interface_index = -1;
         let mut alt_setting_index = -1;
@@ -126,7 +126,7 @@ impl UsbBackend for RusbBackend {
         }
 
         if interface_index < 0 {
-            return Err(TransportError::InterfaceConfigurationNotFound);
+            return Err(TransportError::NoUsableInterface);
         }
 
         let handle = match device.open() {
@@ -152,27 +152,27 @@ impl UsbBackend for RusbBackend {
             .and_then(|desc| handle.read_product_string_ascii(&desc).ok());
 
         print_verbose!("Claiming interface...");
+        #[cfg(target_os = "linux")]
         if handle.claim_interface(interface_index as u8).is_err() {
-            #[cfg(target_os = "linux")]
-            {
-                print_verbose!("Attempt failed. Detaching driver...");
-                let _ = handle.detach_kernel_driver(interface_index as u8);
-                print_verbose!("Claiming interface again...");
-                if handle.claim_interface(interface_index as u8).is_err() {
-                    return Err(TransportError::InterfaceClaimFailed);
-                }
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err(TransportError::InterfaceClaimFailed);
-            }
+            print_verbose!("Attempt failed. Detaching driver...");
+            let _ = handle.detach_kernel_driver(interface_index as u8);
+            print_verbose!("Claiming interface again...");
+            handle.claim_interface(interface_index as u8).map_err(|e| {
+                TransportError::Setup("Failed to claim USB interface".into(), Box::new(e))
+            })?;
         }
+        #[cfg(not(target_os = "linux"))]
+        handle.claim_interface(interface_index as u8).map_err(|e| {
+            TransportError::Setup("Failed to claim USB interface".into(), Box::new(e))
+        })?;
 
         if alt_setting_index != 0 {
             print_verbose!("Setting up interface...");
             handle
                 .set_alternate_setting(interface_index as u8, alt_setting_index as u8)
-                .map_err(|_| TransportError::InterfaceSetupFailed)?;
+                .map_err(|e| {
+                    TransportError::Setup("Failed to configure USB interface".into(), Box::new(e))
+                })?;
         }
 
         Ok(Self {

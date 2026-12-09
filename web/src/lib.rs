@@ -346,7 +346,6 @@ fn get_present(obj: &js_sys::Object, key: &str) -> Result<Option<JsValue>, JsVal
 #[wasm_bindgen]
 pub struct FlashJob {
     prepared: PreparedFlash<JsReader, JsReader>,
-    erase: bool,
 }
 
 #[wasm_bindgen]
@@ -358,7 +357,7 @@ impl FlashJob {
 
     /// Returns whether a NAND erase of USERDATA was requested, which wipes the device's data.
     pub fn erases_userdata(&self) -> bool {
-        self.erase
+        self.prepared.erases_userdata()
     }
 
     /// Connects to a Samsung Download Mode device and executes the flash, consuming the job.
@@ -442,8 +441,11 @@ pub async fn prepare_flash(
         .disable_verity(options.disable_verity)
         .disable_verification(options.disable_verification)
         .skip_size_check(options.skip_size_check)
-        .skip(&options.skip)
-        .sales_code(sales_code);
+        .skip(&options.skip);
+
+    if let Some(code) = sales_code {
+        req = req.sales_code(code);
+    }
 
     if let Some(pit) = pit_bytes {
         req = req.pit(pit);
@@ -456,8 +458,5 @@ pub async fn prepare_flash(
         .await
         .map_err(to_js_err)?;
 
-    Ok(FlashJob {
-        prepared,
-        erase: options.erase,
-    })
+    Ok(FlashJob { prepared })
 }

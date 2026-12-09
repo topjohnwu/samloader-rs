@@ -18,7 +18,8 @@ use std::fmt;
 
 /// Diagnostic and identity information retrieved from a connected Samsung device in Download mode.
 /// This corresponds to the pre-handshake `DVIF` ASCII query.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DeviceInfo {
     /// The Samsung device model string (e.g., `"SM-F968B"` or `"SM-S931U1"`).
     pub model: Option<String>,
@@ -49,7 +50,7 @@ impl DeviceInfo {
     ///
     /// The response format returned by Samsung bootloader (`handle_dvif` in `abl_odin.efi`) is:
     /// `@#KEY1=VALUE1;KEY2=VALUE2;...;`
-    pub fn parse(response: &str) -> Result<Self, OdinError> {
+    pub(crate) fn parse(response: &str) -> Result<Self, OdinError> {
         let trimmed = response.trim();
         let payload = if let Some(idx) = trimmed.find("@#") {
             &trimmed[idx + 2..]
@@ -148,12 +149,13 @@ impl fmt::Display for DeviceInfo {
 }
 
 /// Device information returned by the in-session binary protocol (Opcode `0x69`).
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SessionDeviceInfo {
     /// Tag 0: Device model string (e.g. `"SM-F968B"`).
     pub model: Option<String>,
     /// Tag 1: Unique Number / Storage CID (32-character hex string).
-    pub unique_number: Option<String>,
+    pub serial_number: Option<String>,
     /// Tag 2: Sales code (e.g. `"TUR"`).
     pub sales_code: Option<String>,
     /// Tag 3: Carrier code (checked by `odin4` for blocked carriers).
@@ -174,7 +176,7 @@ impl SessionDeviceInfo {
     ///   - Tag 1: Unique Number / Storage CID
     ///   - Tag 2: Sales code
     ///   - Tag 3: Carrier code
-    pub fn parse(data: &[u8]) -> Result<Self, OdinError> {
+    pub(crate) fn parse(data: &[u8]) -> Result<Self, OdinError> {
         if data.len() < 8 {
             return Err(OdinError::DeviceInfoUnavailable);
         }
@@ -217,7 +219,7 @@ impl SessionDeviceInfo {
 
                 match tag {
                     0 => info.model = Some(str_val),
-                    1 => info.unique_number = Some(str_val),
+                    1 => info.serial_number = Some(str_val),
                     2 => info.sales_code = Some(str_val),
                     3 => info.carrier = Some(str_val),
                     _ => {}
@@ -335,7 +337,7 @@ mod tests {
         let info = SessionDeviceInfo::parse(&data).expect("Failed to parse binary");
         assert_eq!(info.model.as_deref(), Some("SM-F968B"));
         assert_eq!(
-            info.unique_number.as_deref(),
+            info.serial_number.as_deref(),
             Some("1501004b333230340000000000000000")
         );
         assert_eq!(info.sales_code.as_deref(), Some("TUR"));

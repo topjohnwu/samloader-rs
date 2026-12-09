@@ -93,10 +93,7 @@ impl OdinConnection {
     /// Can be called prior to [`begin_session`](Self::begin_session) to inspect the device without opening an Odin session.
     pub async fn query_device_info(&mut self) -> Result<DeviceInfo, OdinError> {
         progress::println_verbose(|| "Querying device info via DVIF...");
-        self.usb
-            .send(b"DVIF", HANDSHAKE_TIMEOUT)
-            .await
-            .map_err(OdinError::SendCommandFailed)?;
+        self.usb.send(b"DVIF", HANDSHAKE_TIMEOUT).await?;
 
         let mut buffer = [0u8; 1024];
         let received_size = match self.usb.receive(&mut buffer, HANDSHAKE_TIMEOUT).await {
@@ -117,14 +114,9 @@ impl OdinConnection {
 
         self.usb.reset().await;
 
-        self.send_string("ODIN", HANDSHAKE_TIMEOUT)
-            .await
-            .map_err(OdinError::HandshakeSendFailed)?;
+        self.send_string("ODIN", HANDSHAKE_TIMEOUT).await?;
 
-        let mut response = self
-            .receive_string(HANDSHAKE_TIMEOUT)
-            .await
-            .map_err(OdinError::HandshakeReceiveFailed)?;
+        let mut response = self.receive_string(HANDSHAKE_TIMEOUT).await?;
 
         // A stale FAIL response may precede LOKE, either in a separate read or,
         // on serial transports without packet boundaries, in the same read.
@@ -285,11 +277,7 @@ impl OdinSession {
     async fn send_command(&mut self, cmd: &Command, timeout: Duration) -> Result<(), OdinError> {
         progress::println_verbose(|| format!("Sending command: {:#04X?}", cmd));
         let cmd_bytes = cmd.pack();
-        self.connection
-            .usb
-            .send(&cmd_bytes, timeout)
-            .await
-            .map_err(OdinError::SendCommandFailed)?;
+        self.connection.usb.send(&cmd_bytes, timeout).await?;
         if self.empty_packet_after_request() {
             // The command itself was sent, so a failed empty packet is not an error
             let _ = self.connection.usb.send(&[], EMPTY_PACKET_TIMEOUT).await;
@@ -308,7 +296,7 @@ impl OdinSession {
             .usb
             .send(&chunk_bytes, timeout)
             .await
-            .map_err(OdinError::SendCommandFailed)
+            .map_err(OdinError::from)
     }
 
     async fn receive_response(&mut self, timeout: Duration) -> Result<Response, OdinError> {
@@ -332,7 +320,7 @@ impl OdinSession {
             .usb
             .receive(data, timeout)
             .await
-            .map_err(OdinError::ReceivePacketFailed)
+            .map_err(OdinError::from)
     }
 
     async fn request_and_response(
@@ -352,10 +340,10 @@ impl OdinSession {
         }
 
         if response.response_type != expected_type {
-            return Err(OdinError::ResponseTypeMismatch {
-                expected: expected_type,
-                received: response.response_type,
-            });
+            return Err(OdinError::InvalidResponse(format!(
+                "Response type mismatch! Expected: {expected_type}, Received: {}",
+                response.response_type
+            )));
         }
 
         if response.signed_value() < 0 {
@@ -401,10 +389,10 @@ impl OdinSession {
         }
 
         if response.response_type != STREAMING_CHUNK_ACK && response.response_type != CMD_PIT {
-            return Err(OdinError::ResponseTypeMismatch {
-                expected: CMD_PIT,
-                received: response.response_type,
-            });
+            return Err(OdinError::InvalidResponse(format!(
+                "Response type mismatch! Expected: {CMD_PIT}, Received: {}",
+                response.response_type
+            )));
         }
 
         if response.signed_value() < 0 {
@@ -664,10 +652,7 @@ impl OdinSession {
 
             self.send_chunk(&chunk, COMMAND_TIMEOUT).await?;
 
-            let response = self
-                .receive_response(self.slice_timeout)
-                .await
-                .map_err(|e| OdinError::ChunkResponseReceiveFailed(Box::new(e)))?;
+            let response = self.receive_response(self.slice_timeout).await?;
 
             if response.is_fail() {
                 return Err(OdinError::Loke(LokeError::from_status(
@@ -676,10 +661,10 @@ impl OdinSession {
             }
 
             if response.response_type != STREAMING_CHUNK_ACK {
-                return Err(OdinError::ResponseTypeMismatch {
-                    expected: STREAMING_CHUNK_ACK,
-                    received: response.response_type,
-                });
+                return Err(OdinError::InvalidResponse(format!(
+                    "Response type mismatch! Expected: {STREAMING_CHUNK_ACK}, Received: {}",
+                    response.response_type
+                )));
             }
 
             if response.signed_value() < 0 {
@@ -689,10 +674,10 @@ impl OdinSession {
             }
 
             if response.value as usize != chunk_index {
-                return Err(OdinError::ChunkIndexMismatch {
-                    expected: chunk_index,
-                    received: response.value,
-                });
+                return Err(OdinError::InvalidResponse(format!(
+                    "Expected chunk index: {chunk_index}, Received: {}",
+                    response.value
+                )));
             }
 
             progress::inc(chunk_buffer.len() as u64);
