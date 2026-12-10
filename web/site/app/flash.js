@@ -83,26 +83,32 @@ async function runFlashWithFiles(
 
     appendLog("Validating firmware files...");
     const job = await prepareFlash(preparedFiles, options);
+    let jobConsumed = false;
+    try {
+      // Mirror the CLI: confirm before a flash that wipes the device's data
+      const wipeReasons = [];
+      if (job.erases_userdata()) wipeReasons.push("NAND Erase is enabled.");
+      if (job.flashes_userdata()) wipeReasons.push("The flash list contains userdata.");
+      if (
+        wipeReasons.length > 0 &&
+        !skipWipeConfirmAlreadyAsked &&
+        flashHandlers.confirmWipe &&
+        !flashHandlers.confirmWipe(wipeReasons)
+      ) {
+        flashHandlers.onAborted?.();
+        appendLog("Flashing aborted by user.");
+        return { success: false, aborted: true };
+      }
 
-    // Mirror the CLI: confirm before a flash that wipes the device's data
-    const wipeReasons = [];
-    if (job.erases_userdata()) wipeReasons.push("NAND Erase is enabled.");
-    if (job.flashes_userdata()) wipeReasons.push("The flash list contains userdata.");
-    if (
-      wipeReasons.length > 0 &&
-      !skipWipeConfirmAlreadyAsked &&
-      flashHandlers.confirmWipe &&
-      !flashHandlers.confirmWipe(wipeReasons)
-    ) {
-      job.free();
-      flashHandlers.onAborted?.();
-      appendLog("Flashing aborted by user.");
-      return { success: false, aborted: true };
+      flashHandlers.onFlashing?.();
+      appendLog(`Executing flash via backend '${state.selectedBackend}'...`);
+      jobConsumed = true;
+      await job.execute(state.selectedBackend, false);
+    } finally {
+      if (!jobConsumed) {
+        job.free();
+      }
     }
-
-    flashHandlers.onFlashing?.();
-    appendLog(`Executing flash via backend '${state.selectedBackend}'...`);
-    await job.execute(state.selectedBackend, false);
 
     flashHandlers.onSuccess?.(rebootOutcome(options.reboot ?? state.rebootMode));
     appendLog("=== Flashing Process Finished Successfully ===");

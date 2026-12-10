@@ -122,15 +122,20 @@ pub(crate) async fn run(
     // Validate and index the inputs before connecting to the device
     let prepared = request.prepare().await?;
 
-    if !args.force && prepared.flashes_userdata() {
+    if !args.force
+        && let Some(reason) =
+            wipe_warning_reason(prepared.erases_userdata(), prepared.flashes_userdata())
+    {
         if !io::stdin().is_terminal() {
-            return Err(
-                "Flash list contains userdata, which will wipe the device's data. \
-                        Pass --force to flash it without a terminal."
-                    .into(),
-            );
+            return Err(format!(
+                "{reason}, which will wipe the device's data. \
+                 Pass --force to continue without a terminal."
+            )
+            .into());
         }
-        if !confirm("Flash list contains userdata. This will wipe the device's data. Continue?") {
+        if !confirm(&format!(
+            "{reason}. This will wipe the device's data. Continue?"
+        )) {
             return Err("Flashing aborted by user.".into());
         }
     }
@@ -148,4 +153,35 @@ pub(crate) async fn run(
         };
     }
     Ok(())
+}
+
+fn wipe_warning_reason(erases_userdata: bool, flashes_userdata: bool) -> Option<&'static str> {
+    match (erases_userdata, flashes_userdata) {
+        (true, true) => Some("NAND erase is enabled and flash list contains userdata"),
+        (true, false) => Some("NAND erase is enabled"),
+        (false, true) => Some("Flash list contains userdata"),
+        (false, false) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wipe_warning_reason;
+
+    #[test]
+    fn test_wipe_warning_reason() {
+        assert_eq!(wipe_warning_reason(false, false), None);
+        assert_eq!(
+            wipe_warning_reason(true, false),
+            Some("NAND erase is enabled")
+        );
+        assert_eq!(
+            wipe_warning_reason(false, true),
+            Some("Flash list contains userdata")
+        );
+        assert_eq!(
+            wipe_warning_reason(true, true),
+            Some("NAND erase is enabled and flash list contains userdata")
+        );
+    }
 }

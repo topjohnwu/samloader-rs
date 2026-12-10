@@ -313,7 +313,7 @@ pub(crate) struct FlashArgs {
     #[arg(long)]
     pub(crate) disable_verification: bool,
 
-    /// Flash userdata without asking for confirmation
+    /// Skip confirmation before wiping userdata (flashing userdata or NAND erase)
     #[arg(long)]
     pub(crate) force: bool,
 
