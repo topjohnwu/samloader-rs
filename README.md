@@ -26,16 +26,15 @@ Options:
 
 ## Features
 
-- Combines both firmware downloading and flashing into a single utility.
-- Downloads firmware using multiple parallel connections (default: 8) to bypass server-side connection speed throttling and maximize bandwidth usage.
-- Decrypts firmware files on-the-fly, eliminating separate download and decryption steps.
-- Supports flashing raw images and official package files across Linux, macOS, and Windows.
-- Processes and extracts official TAR firmware packages in-memory, avoiding slow disk write operations.
-- Transmits raw LZ4-compressed data directly to supported devices to reduce USB transfer size and time.
+- Combines firmware downloading, verification, and Odin flashing into a single cross-platform utility for Linux, macOS, and Windows.
+- Downloads firmware over multiple parallel connections (default: 8) with resumable checkpoints, on-the-fly decryption, and selective component extraction (`--select bl,ap,cp,home_csc,...`) without downloading or storing the entire encrypted archive first.
+- Processes official `.tar` / `.tar.md5` firmware packages in-memory with MD5 verification and transmits raw LZ4-compressed images directly to supported devices to minimize disk I/O and USB transfer time.
+- Supports advanced Odin flashing operations including raw/auto-matched partition images, partition skipping (`--skip`), AVB `vbmeta` flag patching (`--disable-verity`, `--disable-verification`), PIT dumping/flashing, NAND erase, and CSC/sales code updates (`--csc-code`).
+- Queries Download Mode device diagnostics (`detect`, including `odin4 -i`-compatible `--json` output) and reboots normal-mode devices into Download Mode over AT (`reboot-download`).
 
 ## Web App
 
-You can also use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally. It runs on desktop Chromium browsers using WebAssembly, WebUSB/Web Serial, and an optional Tampermonkey userscript for Samsung FUS downloads. See [web/README.md](web/README.md) for details and browser compatibility.
+You can also use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as an offline-capable PWA. It runs via WebAssembly with WebUSB and Web Serial (`vcom`) across desktop Chromium, Android Chrome, and Desktop Firefox 151+ for local flashing, plus optional Samsung FUS firmware lookup, download, and **Download & Flash** via a Tampermonkey userscript on desktop Chromium and extension-capable Android browsers (such as Edge for Android). See [web/README.md](web/README.md) for full details and browser compatibility.
 
 ## Install
 
