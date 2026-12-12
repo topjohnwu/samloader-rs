@@ -69,6 +69,7 @@ fn main() {
                     Command::Download(args) => commands::download::run(args, verbose).await,
                     Command::CheckUpdate(args) => commands::check_update::run(args).await,
                     Command::Detect(args) => commands::detect::run(args, usb_backend).await,
+                    Command::Doctor(args) => commands::doctor::run(args, usb_backend).await,
                     Command::DumpPit(args) => commands::pit::dump(args, usb_backend, verbose).await,
                     Command::PrintPit(args) => {
                         commands::pit::print(args, usb_backend, verbose).await

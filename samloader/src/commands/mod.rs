@@ -16,6 +16,7 @@
 
 pub(crate) mod check_update;
 pub(crate) mod detect;
+pub(crate) mod doctor;
 pub(crate) mod download;
 #[cfg(target_os = "linux")]
 pub(crate) mod fix_usb;

@@ -55,6 +55,10 @@ pub(crate) trait UsbBackend: Sized + UsbTransfer {
 
     /// Instantiates a new backend session wrapper for a given device.
     async fn new(device: Self::UsbDevice) -> Result<Self, TransportError>;
+    /// Opens and immediately closes a native handle without claiming interfaces,
+    /// detaching drivers, resetting the device, or transferring protocol data.
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn check_access(device: Self::UsbDevice) -> Result<(), TransportError>;
     /// Searches for a matching connected device based on a predicate.
     async fn find_device<'a, F>(predicate: F) -> Result<Self::UsbDevice, TransportError>
     where

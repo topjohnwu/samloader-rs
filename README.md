@@ -9,6 +9,7 @@ Commands:
   download         Download firmware
   check-update     Check available versions
   detect           Indicates whether or not a download mode device can be detected
+  doctor           Diagnose device visibility and handle access without flashing or rebooting
   dump-pit         Dumps the connected device's PIT file to the specified output file
   print-pit        Prints the contents of a PIT file in a human readable format
   flash            Flashes one or more firmware files to your phone
@@ -31,6 +32,29 @@ Options:
 - Processes official `.tar` / `.tar.md5` firmware packages in-memory with MD5 verification and transmits raw LZ4-compressed images directly to supported devices to minimize disk I/O and USB transfer time.
 - Supports advanced Odin flashing operations including raw/auto-matched partition images, partition skipping (`--skip`), AVB `vbmeta` flag patching (`--disable-verity`, `--disable-verification`), PIT dumping/flashing, NAND erase, and CSC/sales code updates (`--csc-code`).
 - Queries Download Mode device diagnostics (`detect`, including `odin4 -i`-compatible `--json` output) and reboots normal-mode devices into Download Mode over AT (`reboot-download`).
+
+## Troubleshoot device access
+
+Run `samloader doctor` to check Download Mode device visibility and handle access
+using the selected USB backend. Use `samloader doctor --json` for a machine-readable
+report, or `samloader doctor --usb-backend vcom` to select a different enabled backend.
+The report includes the CLI version, OS/architecture, enabled and selected backends,
+diagnostic status, error details, and platform-specific troubleshooting suggestions.
+
+Exit status is **0** when a device handle can be opened and **1** when no device is
+visible or a backend/access check fails. JSON output is a single object on stdout,
+including on diagnostic failure. Its `status` is one of `ok`, `device_not_found`,
+`permission_denied`, `device_access_error`, or `backend_error`. The
+`device_detected` and `device_accessible` fields are `null` when the respective
+result is unknown or the check was not performed.
+
+Doctor checks the **first** matching device and opens/closes its handle without
+claiming interfaces, detaching drivers, resetting, sending Odin commands, flashing,
+or rebooting. Serial handles use the OS driver at 115200 baud; opening a port may
+apply the driver's serial line settings. It does not install drivers or change
+permissions. A successful handle check does not guarantee a usable flashing
+interface, and a missing device can also indicate an incompatible driver/backend.
+On Windows, the default backend is `vcom` when available.
 
 ## Web App
 

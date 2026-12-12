@@ -41,6 +41,26 @@ pub enum DeviceMode {
     Normal,
 }
 
+/// Checks native handle access to the first Download Mode device.
+///
+/// Unlike connecting an Odin session, this does not claim interfaces, detach
+/// drivers, reset the device, or send protocol data. Serial handles are opened
+/// with the OS driver at 115200 baud. Successful access does not guarantee that
+/// the device exposes a usable flashing interface.
+///
+/// Returns [`TransportError::DeviceNotFound`] if no compatible device is visible.
+/// Open failures are wrapped in [`TransportError::DeviceAccess`]; enumeration
+/// errors are propagated separately.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn probe_device_access(usb_backend: UsbBackendOption) -> Result<(), TransportError> {
+    with_backend!(usb_backend, |B| probe_access::<B>().await)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn probe_access<B: UsbBackend>() -> Result<(), TransportError> {
+    B::check_access(DeviceMode::Download.find::<B>().await?).await
+}
+
 impl DeviceMode {
     /// Returns the mode of a Samsung device with the given VID/PID, or `None` if
     /// it is not a Samsung device.
@@ -283,6 +303,8 @@ mod tests {
 
     thread_local! {
         static DEVICES: RefCell<Vec<FakeDevice>> = const { RefCell::new(Vec::new()) };
+        static CALLS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static FAIL_ENUMERATION: RefCell<bool> = const { RefCell::new(false) };
     }
 
     struct FakeBackend {
@@ -292,8 +314,11 @@ mod tests {
     #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
     #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     impl UsbTransfer for FakeBackend {
-        async fn reset(&mut self) {}
+        async fn reset(&mut self) {
+            CALLS.with_borrow_mut(|calls| calls.push("reset"));
+        }
         async fn send(&mut self, _data: &[u8], _timeout: Duration) -> Result<(), TransportError> {
+            CALLS.with_borrow_mut(|calls| calls.push("send"));
             Ok(())
         }
         async fn receive(
@@ -301,6 +326,7 @@ mod tests {
             _data: &mut [u8],
             _timeout: Duration,
         ) -> Result<usize, TransportError> {
+            CALLS.with_borrow_mut(|calls| calls.push("receive"));
             Ok(0)
         }
     }
@@ -310,7 +336,19 @@ mod tests {
     impl UsbBackend for FakeBackend {
         type UsbDevice = FakeDevice;
 
+        #[cfg(not(target_arch = "wasm32"))]
+        async fn check_access(device: Self::UsbDevice) -> Result<(), TransportError> {
+            CALLS.with_borrow_mut(|calls| calls.push("check_access"));
+            match device.2 {
+                Open::Ok => Ok(()),
+                _ => Err(TransportError::DeviceAccess(Box::new(
+                    std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                ))),
+            }
+        }
+
         async fn new(device: Self::UsbDevice) -> Result<Self, TransportError> {
+            CALLS.with_borrow_mut(|calls| calls.push("new"));
             match device.2 {
                 Open::Ok => Ok(Self { pid: device.1 }),
                 Open::NoInterface => Err(TransportError::NoUsableInterface),
@@ -325,6 +363,12 @@ mod tests {
         where
             F: FnMut(u16, u16) -> bool + MaybeSend + 'a,
         {
+            CALLS.with_borrow_mut(|calls| calls.push("find"));
+            if FAIL_ENUMERATION.with_borrow(|fail| *fail) {
+                return Err(TransportError::Backend(Box::new(std::io::Error::other(
+                    "enumeration failed",
+                ))));
+            }
             DEVICES
                 .with_borrow(|d| d.iter().copied().find(|&(vid, pid, _)| predicate(vid, pid)))
                 .ok_or(TransportError::DeviceNotFound)
@@ -334,6 +378,50 @@ mod tests {
     fn open_normal_mode(devices: &[FakeDevice]) -> Result<FakeBackend, TransportError> {
         DEVICES.set(devices.to_vec());
         futures::executor::block_on(DeviceMode::Normal.open())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_probe_only_finds_and_checks_access() {
+        DEVICES.set(vec![
+            (VID_SAMSUNG, PID_NORMAL, Open::ClaimFailed),
+            (0x18D1, PID_GALAXY_S2, Open::ClaimFailed),
+            (VID_SAMSUNG, PID_GALAXY_S2, Open::Ok),
+        ]);
+        CALLS.set(Vec::new());
+        futures::executor::block_on(probe_access::<FakeBackend>()).unwrap();
+        assert_eq!(CALLS.take(), ["find", "check_access"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_probe_not_found_does_not_open() {
+        DEVICES.set(vec![(VID_SAMSUNG, PID_NORMAL, Open::Ok)]);
+        CALLS.set(Vec::new());
+        let result = futures::executor::block_on(probe_access::<FakeBackend>());
+        assert!(matches!(result, Err(TransportError::DeviceNotFound)));
+        assert_eq!(CALLS.take(), ["find"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_probe_access_error_is_preserved() {
+        DEVICES.set(vec![(VID_SAMSUNG, PID_GALAXY_S2, Open::ClaimFailed)]);
+        CALLS.set(Vec::new());
+        let result = futures::executor::block_on(probe_access::<FakeBackend>());
+        assert!(matches!(result, Err(TransportError::DeviceAccess(_))));
+        assert_eq!(CALLS.take(), ["find", "check_access"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_probe_enumeration_error_is_not_missing_device() {
+        CALLS.set(Vec::new());
+        FAIL_ENUMERATION.set(true);
+        let result = futures::executor::block_on(probe_access::<FakeBackend>());
+        FAIL_ENUMERATION.set(false);
+        assert!(matches!(result, Err(TransportError::Backend(_))));
+        assert_eq!(CALLS.take(), ["find"]);
     }
 
     #[test]

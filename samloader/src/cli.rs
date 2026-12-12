@@ -98,6 +98,9 @@ pub(crate) enum Command {
     #[command(verbatim_doc_comment)]
     Detect(DetectArgs),
 
+    /// Diagnose device visibility and handle access without flashing or rebooting
+    Doctor(DoctorArgs),
+
     /// Dumps the connected device's PIT file to the specified output file
     DumpPit(DumpPitArgs),
 
@@ -233,6 +236,13 @@ pub(crate) struct DetectArgs {
 }
 
 #[derive(Args)]
+pub(crate) struct DoctorArgs {
+    /// Output the diagnostic report as JSON
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Args)]
 pub(crate) struct DumpPitArgs {
     #[command(flatten)]
     pub(crate) odin: OdinArgs,
@@ -363,6 +373,42 @@ pub(crate) struct VerifyMd5Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_doctor_parser() {
+        let cli = Cli::try_parse_from(["samloader", "doctor"]).unwrap();
+        let Command::Doctor(args) = cli.command else {
+            panic!("expected doctor");
+        };
+        assert!(!args.json);
+        for backend in UsbBackendOption::ALL {
+            for argv in [
+                vec![
+                    "samloader",
+                    "--usb-backend",
+                    backend.as_str(),
+                    "doctor",
+                    "--json",
+                ],
+                vec![
+                    "samloader",
+                    "doctor",
+                    "--json",
+                    "--usb-backend",
+                    backend.as_str(),
+                ],
+            ] {
+                let cli = Cli::try_parse_from(argv).unwrap();
+                assert_eq!(cli.usb_backend, *backend);
+                let Command::Doctor(args) = cli.command else {
+                    panic!("expected doctor");
+                };
+                assert!(args.json);
+            }
+        }
+        assert!(Cli::try_parse_from(["samloader", "doctor", "--wait"]).is_err());
+        assert!(Cli::try_parse_from(["samloader", "doctor", "--usb-backend", "invalid"]).is_err());
+    }
 
     #[test]
     fn test_odin_component_parser() {
