@@ -86,6 +86,18 @@ impl RusbBackend {
 impl UsbBackend for RusbBackend {
     type UsbDevice = ::rusb::Device<Context>;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn check_access(device: Self::UsbDevice) -> Result<(), TransportError> {
+        device.open().map(drop).map_err(|e| {
+            let kind = if e == ::rusb::Error::Access {
+                std::io::ErrorKind::PermissionDenied
+            } else {
+                std::io::ErrorKind::Other
+            };
+            TransportError::DeviceAccess(Box::new(std::io::Error::new(kind, e)))
+        })
+    }
+
     async fn new(device: Self::UsbDevice) -> Result<Self, TransportError> {
         // Locate the CDC data interface from cached descriptors before opening the
         // device, so unrelated devices are never opened or reconfigured.
@@ -193,13 +205,12 @@ impl UsbBackend for RusbBackend {
             TransportError::Setup("Failed to create libusb context".into(), Box::new(e))
         })?;
 
-        if let Ok(devices) = context.devices() {
-            for device in devices.iter() {
-                if let Ok(descriptor) = device.device_descriptor()
-                    && predicate(descriptor.vendor_id(), descriptor.product_id())
-                {
-                    return Ok(device);
-                }
+        let devices = context.devices().map_err(TransportError::backend)?;
+        for device in devices.iter() {
+            if let Ok(descriptor) = device.device_descriptor()
+                && predicate(descriptor.vendor_id(), descriptor.product_id())
+            {
+                return Ok(device);
             }
         }
 

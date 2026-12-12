@@ -41,6 +41,8 @@ pub(crate) use backend::with_backend;
 pub use discovery::DeviceMode;
 pub use discovery::detect_device;
 pub(crate) use discovery::open_download_backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub use discovery::probe_device_access;
 #[cfg(target_arch = "wasm32")]
 pub use discovery::request_device;
 #[cfg(any(feature = "nusb", feature = "rusb"))]

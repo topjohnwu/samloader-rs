@@ -52,6 +52,20 @@ impl SerialBackend {
 impl UsbBackend for SerialBackend {
     type UsbDevice = serialport::SerialPortInfo;
 
+    async fn check_access(device: Self::UsbDevice) -> Result<(), TransportError> {
+        serialport::new(&device.port_name, 115_200)
+            .timeout(Duration::from_millis(1000))
+            .open()
+            .map(drop)
+            .map_err(|e| {
+                let kind = match e.kind() {
+                    serialport::ErrorKind::Io(kind) => kind,
+                    _ => std::io::ErrorKind::Other,
+                };
+                TransportError::DeviceAccess(Box::new(std::io::Error::new(kind, e)))
+            })
+    }
+
     async fn new(device: Self::UsbDevice) -> Result<Self, TransportError> {
         let info = match &device.port_type {
             serialport::SerialPortType::UsbPort(info) => info,
@@ -79,13 +93,12 @@ impl UsbBackend for SerialBackend {
     where
         F: FnMut(u16, u16) -> bool + MaybeSend + 'a,
     {
-        if let Ok(ports) = serialport::available_ports() {
-            for port in ports {
-                if let serialport::SerialPortType::UsbPort(ref info) = port.port_type
-                    && predicate(info.vid, info.pid)
-                {
-                    return Ok(port);
-                }
+        let ports = serialport::available_ports().map_err(TransportError::backend)?;
+        for port in ports {
+            if let serialport::SerialPortType::UsbPort(ref info) = port.port_type
+                && predicate(info.vid, info.pid)
+            {
+                return Ok(port);
             }
         }
 

@@ -414,6 +414,11 @@ impl MockBackend {
 impl UsbBackend for MockBackend {
     type UsbDevice = ();
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn check_access(_device: Self::UsbDevice) -> Result<(), TransportError> {
+        Ok(())
+    }
+
     async fn new(_device: Self::UsbDevice) -> Result<Self, TransportError> {
         Ok(Self::new())
     }

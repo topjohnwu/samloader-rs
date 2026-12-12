@@ -1395,6 +1395,7 @@ dependencies = [
  "samloader-fus",
  "samloader-odin",
  "samloader-pit",
+ "serde_json",
  "tokio",
 ]
 

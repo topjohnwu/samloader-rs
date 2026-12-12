@@ -200,6 +200,15 @@ impl NusbBackend {
 impl UsbBackend for NusbBackend {
     type UsbDevice = ::nusb::DeviceInfo;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn check_access(device: Self::UsbDevice) -> Result<(), TransportError> {
+        device
+            .open()
+            .await
+            .map(drop)
+            .map_err(|e| TransportError::DeviceAccess(Box::new(std::io::Error::from(e))))
+    }
+
     async fn new(device: Self::UsbDevice) -> Result<Self, TransportError> {
         let handle = device
             .open()
@@ -284,11 +293,12 @@ impl UsbBackend for NusbBackend {
     where
         F: FnMut(u16, u16) -> bool + MaybeSend + 'a,
     {
-        if let Ok(devices) = ::nusb::list_devices().await {
-            for device in devices {
-                if predicate(device.vendor_id(), device.product_id()) {
-                    return Ok(device);
-                }
+        let devices = ::nusb::list_devices()
+            .await
+            .map_err(TransportError::backend)?;
+        for device in devices {
+            if predicate(device.vendor_id(), device.product_id()) {
+                return Ok(device);
             }
         }
         Err(TransportError::DeviceNotFound)
