@@ -90,7 +90,7 @@ export function setupControlsPanel() {
       els.backendSelect.disabled = s.isBusy || s.backendOptions.length === 0;
     }
 
-    if (els.backendGroup) els.backendGroup.hidden = !canFlash;
+    if (els.backendGroup) els.backendGroup.hidden = !d.showBackendSelector;
     if (els.connectionChip) els.connectionChip.hidden = !canFlash;
     if (els.deviceCard) els.deviceCard.hidden = !canFlash;
 

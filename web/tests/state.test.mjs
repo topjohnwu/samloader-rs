@@ -82,6 +82,42 @@ describe("getDerivedState", () => {
     assert.equal(dSafari.isLocal, false);
   });
 
+  test("only shows USB backend selector when multiple backends are available", () => {
+    const nusb = { id: "nusb", label: "WebUSB (nusb)" };
+    const vcom = { id: "vcom", label: "WebSerial (vcom)" };
+    const mock = { id: "mock", label: "Mock Device (Debug)" };
+
+    // Single backend (Android WebView/Chrome WebUSB-only, or Desktop Firefox WebSerial-only)
+    assert.equal(getDerivedState(makeState({ backendOptions: [] })).showBackendSelector, false);
+    assert.equal(getDerivedState(makeState({ backendOptions: [nusb] })).showBackendSelector, false);
+    assert.equal(getDerivedState(makeState({ backendOptions: [vcom] })).showBackendSelector, false);
+
+    // Multiple backends (Desktop Chromium, or single real backend + mock)
+    assert.equal(
+      getDerivedState(makeState({ backendOptions: [nusb, vcom] })).showBackendSelector,
+      true
+    );
+    assert.equal(
+      getDerivedState(makeState({ backendOptions: [nusb, mock] })).showBackendSelector,
+      true
+    );
+    assert.equal(
+      getDerivedState(makeState({ backendOptions: [vcom, mock] })).showBackendSelector,
+      true
+    );
+
+    // Hidden whenever flashing is unsupported
+    assert.equal(
+      getDerivedState(
+        makeState({
+          capabilities: { canFlash: false, canDownload: true, extensionSupport: "supported", isEdgeAndroid: false },
+          backendOptions: [nusb, vcom],
+        })
+      ).showBackendSelector,
+      false
+    );
+  });
+
   test("gates local flashing on MD5 status, device mode, and active actions", () => {
     const file = { name: "BL.tar.md5", size: 1024 };
     const base = {

@@ -84,18 +84,56 @@ export async function runDownloadWorker({
   onCancelReady = null,
 } = {}) {
   const { port, dispose: disposeHost } = await openBridgePort();
+  let workerTarget = target;
+  let dirChannel = null;
+  let disposeDirChannel = null;
+  if (
+    target?.kind === "directory" &&
+    typeof target.dirHandle?.__samloaderOpenWorkerChannel === "function"
+  ) {
+    try {
+      const ch = target.dirHandle.__samloaderOpenWorkerChannel();
+      dirChannel = ch.port;
+      disposeDirChannel = ch.dispose;
+      workerTarget = {
+        kind: "directory",
+        dirChannel,
+        dirMeta: ch.meta,
+      };
+    } catch (err) {
+      try {
+        port.close();
+      } catch {
+        // Ignore close errors
+      }
+      disposeHost();
+      throw err;
+    }
+  }
+
+  const cleanupHost = () => {
+    try {
+      disposeDirChannel?.();
+    } catch {
+      // Ignore close errors
+    }
+    disposeHost();
+  };
+
   let worker;
   try {
     worker = new Worker(new URL("../workers/download.js", import.meta.url), {
       type: "module",
     });
   } catch (err) {
-    try {
-      port.close();
-    } catch {
-      // Ignore close errors
+    for (const p of [port, dirChannel]) {
+      try {
+        p?.close();
+      } catch {
+        // Ignore close errors
+      }
     }
-    disposeHost();
+    cleanupHost();
     throw err;
   }
 
@@ -114,7 +152,7 @@ export async function runDownloadWorker({
       if (settled) return;
       settled = true;
       worker.terminate();
-      disposeHost();
+      cleanupHost();
       fn();
     };
 
@@ -158,22 +196,25 @@ export async function runDownloadWorker({
       );
     };
 
+    const transferables = dirChannel ? [port, dirChannel] : [port];
     try {
       worker.postMessage(
         {
           type: "START",
           port,
-          target,
+          target: workerTarget,
           params,
           verbose: Boolean(state.verbose),
         },
-        [port]
+        transferables
       );
     } catch (err) {
-      try {
-        port.close();
-      } catch {
-        // Ignore close errors
+      for (const p of transferables) {
+        try {
+          p.close();
+        } catch {
+          // Ignore close errors
+        }
       }
       finish(() => reject(err));
     }

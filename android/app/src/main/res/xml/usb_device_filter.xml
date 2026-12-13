@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Samsung Electronics USB Vendor ID (0x04e8 = 1256) -->
+    <usb-device vendor-id="1256" />
+</resources>

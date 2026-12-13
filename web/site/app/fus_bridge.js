@@ -107,11 +107,15 @@ export function isBridgeOutdated(installedVersion, expectedVersion = EXPECTED_BR
 
 function readBridgeStatus(bridge) {
   const version = typeof bridge?.version === "string" ? bridge.version : null;
-  return {
+  const status = {
     connected: true,
     version,
     outdated: isBridgeOutdated(version),
   };
+  if (bridge?.builtin === true) {
+    status.builtin = true;
+  }
+  return status;
 }
 
 function ensureUnloadListeners() {

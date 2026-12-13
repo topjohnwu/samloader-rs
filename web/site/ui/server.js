@@ -166,6 +166,7 @@ function getBridgeBannerSpec() {
 }
 
 function renderBridgeBanner() {
+  const bannerEl = document.getElementById("fus-bridge-banner");
   const setupEl = document.getElementById("fus-bridge-setup");
   const connectedEl = document.getElementById("fus-bridge-connected");
   const badgeTextEl = document.getElementById("fus-bridge-badge-text");
@@ -178,16 +179,18 @@ function renderBridgeBanner() {
   const installLink = document.getElementById("link-install-userscript");
   const reloadStep = document.getElementById("bridge-reload-step");
 
-  const { connected, version, outdated } = state.fusBridge;
+  const { connected, version, outdated, builtin } = state.fusBridge;
   if (connected && !outdated) {
     if (setupEl) setupEl.hidden = true;
-    if (connectedEl) connectedEl.hidden = false;
-    if (badgeTextEl) {
+    if (connectedEl) connectedEl.hidden = Boolean(builtin);
+    if (bannerEl) bannerEl.hidden = Boolean(builtin);
+    if (!builtin && badgeTextEl) {
       badgeTextEl.textContent = `Helper Script v${version ?? EXPECTED_BRIDGE_VERSION}`;
     }
     return;
   }
 
+  if (bannerEl) bannerEl.hidden = false;
   if (connectedEl) connectedEl.hidden = true;
   if (!setupEl) return;
   setupEl.hidden = false;

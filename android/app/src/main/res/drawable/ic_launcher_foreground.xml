@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Derived from web/site/favicon.svg (24x24 icon scaled 2.5x into 60dp safe zone, offset +24,+24) -->
+    <group
+        android:scaleX="2.5"
+        android:scaleY="2.5"
+        android:translateX="24"
+        android:translateY="24">
+        <path
+            android:pathData="M14.46,5.38A10.3,5.3 -30 0,1 14.90,16.44"
+            android:strokeColor="#ffffff"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.05" />
+        <path
+            android:pathData="M9.54,18.62A10.3,5.3 -30 0,1 9.10,7.56"
+            android:strokeColor="#ffffff"
+            android:strokeLineCap="round"
+            android:strokeWidth="2.05" />
+        <path
+            android:fillColor="#ffffff"
+            android:pathData="M12.76,3.80L8.70,12.66h2.77L11.24,20.20l4.06,-8.86h-2.77Z" />
+    </group>
+</vector>

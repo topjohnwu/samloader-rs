@@ -78,6 +78,7 @@ export const state = {
     connected: false,
     version: null,
     outdated: false,
+    builtin: false,
   },
   serverQuerying: false,
   serverQueryPhase: null, // null | "history" | "inspect"
@@ -145,6 +146,7 @@ export function getDerivedState(s = state) {
   const { canFlash, canDownload } = s.capabilities;
   const canDownloadNow = Boolean(canDownload && s.isOnline);
   const supported = Boolean(canFlash || canDownloadNow);
+  const showBackendSelector = Boolean(canFlash && s.backendOptions.length > 1);
 
   let effectiveSource;
   if (!canDownloadNow && canFlash) {
@@ -237,6 +239,7 @@ export function getDerivedState(s = state) {
   return {
     canDownloadNow,
     supported,
+    showBackendSelector,
     effectiveSource,
     isServer,
     isLocal,
