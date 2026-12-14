@@ -220,6 +220,16 @@ class MainActivity : Activity() {
     return BuildConfig.APP_URL
   }
 
+  private fun openInExternalBrowser(uri: Uri) {
+    val scheme = uri.scheme?.lowercase()
+    if (scheme == "http" || scheme == "https") {
+      try {
+        startActivity(Intent(Intent.ACTION_VIEW, uri))
+      } catch (_: Throwable) {
+      }
+    }
+  }
+
   private fun originOf(uri: Uri?): String? {
     if (uri == null) return null
     val scheme = uri.scheme?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
@@ -290,17 +300,11 @@ class MainActivity : Activity() {
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val uri = request.url
         val reqOrigin = originOf(uri)
-        if (reqOrigin != null && reqOrigin in allowedOrigins) {
+        if (reqOrigin != null && reqOrigin in allowedOrigins && uri.path?.endsWith(".apk") != true) {
           return false
         }
-        val scheme = uri.scheme?.lowercase()
-        if (scheme == "http" || scheme == "https") {
-          try {
-            startActivity(Intent(Intent.ACTION_VIEW, uri))
-          } catch (_: Throwable) {
-          }
-        }
-        // Block any off-origin or non-HTTP(S) navigation inside the WebView
+        openInExternalBrowser(uri)
+        // Block any off-origin, non-HTTP(S), or APK navigation inside the WebView
         return true
       }
 
@@ -313,6 +317,10 @@ class MainActivity : Activity() {
           showOfflineFallback(error.description?.toString() ?: "Unable to load samloader-web")
         }
       }
+    }
+
+    webView.setDownloadListener { url, _, _, _, _ ->
+      openInExternalBrowser(Uri.parse(url))
     }
 
     webView.webChromeClient = object : WebChromeClient() {
