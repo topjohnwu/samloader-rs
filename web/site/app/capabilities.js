@@ -14,6 +14,13 @@
 
 // Feature and browser capability detection for flashing and Samsung FUS downloading.
 
+export const MIN_ANDROID_APP_VERSION = 1;
+
+export function isAndroidAppOutdated(env = globalThis, minVersion = MIN_ANDROID_APP_VERSION) {
+  const v = env?.window?.__samloaderAndroidVersion;
+  return v !== undefined && !(Number.isInteger(v) && v >= minVersion);
+}
+
 function detectFlashSupport(nav) {
   return Boolean(nav && ("usb" in nav || "serial" in nav));
 }
@@ -124,6 +131,9 @@ function detectExtensionSupport(nav) {
  * }}
  */
 export function detectBrowserCapabilities(env = globalThis) {
+  if (isAndroidAppOutdated(env)) {
+    return { canFlash: false, canDownload: false, extensionSupport: "unlikely", isEdgeAndroid: false };
+  }
   const nav = env?.navigator;
   const canDownload = detectDownloadApiSupport(env);
   const { extensionSupport, isEdgeAndroid } = canDownload

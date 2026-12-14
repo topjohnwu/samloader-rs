@@ -265,6 +265,7 @@ class MainActivity : Activity() {
     }
 
     val bridgeScript = assets.open("samloader_bridge.js").bufferedReader().use { it.readText() }
+      .replace("/*__SAMLOADER_APP_VERSION__*/ 0", BuildConfig.VERSION_CODE.toString())
     WebViewCompat.addDocumentStartJavaScript(webView, bridgeScript, allowedOrigins)
 
     WebViewCompat.addWebMessageListener(

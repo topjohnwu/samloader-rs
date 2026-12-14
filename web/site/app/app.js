@@ -20,7 +20,7 @@ import {
   initWasm,
   setProgressCallback,
 } from "./bridge.js";
-import { detectBrowserCapabilities } from "./capabilities.js";
+import { detectBrowserCapabilities, isAndroidAppOutdated } from "./capabilities.js";
 import {
   isBackendSupported,
   isWebSerialSupported,
@@ -174,5 +174,5 @@ document.addEventListener("DOMContentLoaded", () => {
   } else {
     setupControlsPanel();
   }
-  void setupWasmAndEvents();
+  if (!isAndroidAppOutdated()) void setupWasmAndEvents();
 });

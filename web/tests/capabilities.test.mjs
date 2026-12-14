@@ -15,7 +15,10 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { detectBrowserCapabilities } from "../site/app/capabilities.js";
+import {
+  detectBrowserCapabilities,
+  isAndroidAppOutdated,
+} from "../site/app/capabilities.js";
 
 function makeEnv({
   userAgent = "",
@@ -363,6 +366,24 @@ describe("detectBrowserCapabilities", () => {
       })
     );
     assert.deepEqual(safariIos, {
+      canFlash: false,
+      canDownload: false,
+      extensionSupport: "unlikely",
+      isEdgeAndroid: false,
+    });
+  });
+  test("gates outdated Android wrapper version codes", () => {
+    assert.equal(isAndroidAppOutdated({ window: {} }, 1), false);
+    assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 1 } }, 1), false);
+    assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 1 } }, 2), true);
+    assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 0 } }, 1), true);
+
+    const env = makeEnv({
+      userAgent:
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/134.0.0.0 Mobile Safari/537.36",
+    });
+    env.window.__samloaderAndroidVersion = 0;
+    assert.deepEqual(detectBrowserCapabilities(env), {
       canFlash: false,
       canDownload: false,
       extensionSupport: "unlikely",

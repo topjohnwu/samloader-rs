@@ -15,10 +15,10 @@
 (function () {
   "use strict";
 
-  if (window.__samloaderAndroidBridgeInstalled) return;
+  if (window.__samloaderAndroidVersion) return;
   const native = window.__samloaderNative;
   if (!native || typeof native.postMessage !== "function") return;
-  window.__samloaderAndroidBridgeInstalled = true;
+  window.__samloaderAndroidVersion = /*__SAMLOADER_APP_VERSION__*/ 0;
 
   // --- Shared WebMessageListener Transport (JSON control + Binary ArrayBuffer) ---
   const BIN_REQ_HEADER_SIZE = 24;

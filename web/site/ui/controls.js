@@ -14,6 +14,7 @@
 
 // Top-level layout visibility, header controls, advanced options, and action-bar buttons.
 
+import { isAndroidAppOutdated } from "../app/capabilities.js";
 import { refreshPairedDevicesStatus } from "../app/device.js";
 import { appendLog } from "../app/logger.js";
 import { getDerivedState, notifyStateChange, state, subscribe } from "../app/state.js";
@@ -103,23 +104,28 @@ export function setupControlsPanel() {
     if (els.unsupportedCard) {
       els.unsupportedCard.hidden = supported;
       if (!supported) {
+        const androidOutdated = isAndroidAppOutdated();
         const offlineOnly = !canFlash && canDownload && !s.isOnline;
         const insecure = typeof window !== "undefined" && !window.isSecureContext;
         if (els.unsupportedTitle) {
-          els.unsupportedTitle.textContent = offlineOnly
-            ? "You're offline"
-            : insecure
-              ? "Secure context required"
-              : "Browser not supported";
+          els.unsupportedTitle.textContent = androidOutdated
+            ? "Android app update required"
+            : offlineOnly
+              ? "You're offline"
+              : insecure
+                ? "Secure context required"
+                : "Browser not supported";
         }
         if (els.unsupportedSub) {
-          els.unsupportedSub.textContent = offlineOnly
-            ? "Firmware downloading requires an internet connection. Reconnect to check versions and download from Samsung servers."
-            : insecure
-              ? "This page must be served over HTTPS (or localhost) to access WebUSB, WebSerial, and browser storage."
-              : "This browser does not support WebUSB/WebSerial flashing or a compatible Tampermonkey bridge for Samsung FUS downloads.";
+          els.unsupportedSub.textContent = androidOutdated
+            ? "This version of the samloader-rs Android app is no longer supported. Please update the Android app to continue."
+            : offlineOnly
+              ? "Firmware downloading requires an internet connection. Reconnect to check versions and download from Samsung servers."
+              : insecure
+                ? "This page must be served over HTTPS (or localhost) to access WebUSB, WebSerial, and browser storage."
+                : "This browser does not support WebUSB/WebSerial flashing or a compatible Tampermonkey bridge for Samsung FUS downloads.";
         }
-        if (els.unsupportedBody) els.unsupportedBody.hidden = offlineOnly;
+        if (els.unsupportedBody) els.unsupportedBody.hidden = androidOutdated || offlineOnly;
       }
     }
 
