@@ -155,6 +155,7 @@ const WEB_STATIC_FILES: &[&str] = &[
     "manifest.webmanifest",
     "sw.js",
     "samloader-fus-bridge.user.js",
+    "samloader.apk",
     "favicon.svg",
     "logo.svg",
 ];
@@ -198,7 +199,7 @@ fn collect_dist_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>)
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if rel_posix != "sw.js" {
+            if rel_posix != "sw.js" && rel_posix != "samloader.apk" {
                 out.push((rel_posix, path));
             }
         }
@@ -425,7 +426,10 @@ mod tests {
             "./pkg/samloader_web_bg.wasm".to_string(),
         ]);
         for file in WEB_STATIC_FILES {
-            if *file == "sw.js" || *file == "samloader-fus-bridge.user.js" {
+            if matches!(
+                *file,
+                "sw.js" | "samloader-fus-bridge.user.js" | "samloader.apk"
+            ) {
                 continue;
             }
             expected.insert(format!("./{file}"));

@@ -14,6 +14,7 @@
 
 // Samsung Server panel DOM rendering, input normalization, preferences, and event wiring.
 
+import { isAndroid } from "../app/capabilities.js";
 import { hasDeviceInfo, queryDeviceInfo } from "../app/device.js";
 import { EXPECTED_BRIDGE_VERSION, hasInstalledBridge } from "../app/fus_bridge.js";
 import { appendLog } from "../app/logger.js";
@@ -155,8 +156,8 @@ function getBridgeBannerSpec() {
     title: "Downloads Not Supported in This Browser",
     desc:
       extensionSupport === "unlikely"
-        ? "Downloading firmware directly from Samsung requires the Tampermonkey browser extension, which isn't supported in Chrome on Android. To download firmware, open this page on a computer (Chrome, Edge, Brave, or Opera) or in Microsoft Edge on Android."
-        : "Downloading firmware directly from Samsung requires the Tampermonkey browser extension. If your browser doesn't support extensions, open this page on a computer (Chrome, Edge, Brave, or Opera) or in Microsoft Edge on Android.",
+        ? "Downloading firmware directly from Samsung requires either the samloader Android app or a browser that supports the Tampermonkey extension (desktop Chrome, Edge, Brave, Opera, or Microsoft Edge on Android)."
+        : "Downloading firmware directly from Samsung requires either the samloader Android app or the Tampermonkey browser extension. If your browser doesn't support extensions, install the Android app or open this page in a supported browser.",
     showTampermonkey: true,
     tampermonkeyHtml,
     installLabel: "Install the helper script:",
@@ -173,6 +174,7 @@ function renderBridgeBanner() {
   const titleEl = document.getElementById("fus-bridge-banner-title");
   const descEl = document.getElementById("fus-bridge-banner-desc");
   const manualToggle = document.getElementById("btn-bridge-manual-toggle");
+  const apkActions = document.getElementById("bridge-apk-actions");
   const stepsPanel = document.getElementById("bridge-steps-panel");
   const tampermonkeyStep = document.getElementById("bridge-step-tampermonkey");
   const installStepLabel = document.getElementById("bridge-install-step-label");
@@ -202,6 +204,9 @@ function renderBridgeBanner() {
     delete setupEl.dataset.manualOpen;
   }
 
+  if (apkActions) {
+    apkActions.hidden = !(spec.folded && isAndroid());
+  }
   if (manualToggle) {
     manualToggle.hidden = !spec.folded;
     manualToggle.setAttribute("aria-expanded", String(manualOpen));

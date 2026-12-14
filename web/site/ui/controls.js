@@ -14,7 +14,7 @@
 
 // Top-level layout visibility, header controls, advanced options, and action-bar buttons.
 
-import { isAndroidAppOutdated } from "../app/capabilities.js";
+import { isAndroid, isAndroidAppOutdated } from "../app/capabilities.js";
 import { refreshPairedDevicesStatus } from "../app/device.js";
 import { appendLog } from "../app/logger.js";
 import { getDerivedState, notifyStateChange, state, subscribe } from "../app/state.js";
@@ -36,6 +36,9 @@ export function setupControlsPanel() {
     unsupportedTitle: document.getElementById("unsupported-browser-title"),
     unsupportedSub: document.getElementById("unsupported-browser-subtitle"),
     unsupportedBody: document.querySelector("#unsupported-browser-card .card-body"),
+    unsupportedList: document.getElementById("unsupported-browser-list"),
+    unsupportedApkActions: document.getElementById("unsupported-apk-actions"),
+    unsupportedApkLink: document.getElementById("link-unsupported-apk"),
     slotsCard: document.getElementById("slots-card"),
     logCard: document.getElementById("log-card"),
     firmwareTitle: document.getElementById("firmware-card-title"),
@@ -125,7 +128,15 @@ export function setupControlsPanel() {
                 ? "This page must be served over HTTPS (or localhost) to access WebUSB, WebSerial, and browser storage."
                 : "This browser does not support WebUSB/WebSerial flashing or a compatible Tampermonkey bridge for Samsung FUS downloads.";
         }
-        if (els.unsupportedBody) els.unsupportedBody.hidden = androidOutdated || offlineOnly;
+        const showApkAction = androidOutdated || (!offlineOnly && !insecure && isAndroid());
+        if (els.unsupportedList) els.unsupportedList.hidden = androidOutdated || offlineOnly;
+        if (els.unsupportedApkActions) els.unsupportedApkActions.hidden = !showApkAction;
+        if (els.unsupportedApkLink) {
+          els.unsupportedApkLink.textContent = androidOutdated
+            ? "Download Latest APK"
+            : "Download Android App (APK)";
+        }
+        if (els.unsupportedBody) els.unsupportedBody.hidden = offlineOnly && !showApkAction;
       }
     }
 

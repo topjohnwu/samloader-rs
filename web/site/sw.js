@@ -105,7 +105,13 @@ self.addEventListener("fetch", (event) => {
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
-  if (url.pathname.endsWith("/__fus_relay") || url.pathname.endsWith(".user.js")) return;
+  if (
+    url.pathname.endsWith("/__fus_relay") ||
+    url.pathname.endsWith(".user.js") ||
+    url.pathname.endsWith(".apk")
+  ) {
+    return;
+  }
 
   event.respondWith(
     (async () => {

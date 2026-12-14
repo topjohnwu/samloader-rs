@@ -89,10 +89,13 @@
         </div>
       </div>
       <div class="card-body">
-        <ul class="unsupported-list">
-          <li><strong>Downloading &amp; Flashing:</strong> Use a desktop Chromium browser (Chrome, Edge, Brave, or Opera) or an extension-capable Android browser (such as Microsoft Edge) with WebUSB/WebSerial and Tampermonkey.</li>
+        <ul id="unsupported-browser-list" class="unsupported-list">
+          <li><strong>Downloading &amp; Flashing:</strong> Use a desktop Chromium browser (Chrome, Edge, Brave, or Opera), the samloader Android app, or an extension-capable Android browser (such as Microsoft Edge) with WebUSB/WebSerial and Tampermonkey.</li>
           <li><strong>Why this browser isn't supported:</strong> This browser lacks WebUSB/WebSerial for flashing (e.g. Safari, iOS browsers, and mobile/older Firefox) and does not support Chromium's File System Access API and Tampermonkey bridge for downloads.</li>
         </ul>
+        <div id="unsupported-apk-actions" class="unsupported-actions" hidden>
+          <a id="link-unsupported-apk" class="btn btn-sm btn-primary" href="samloader.apk" download>Download Android App (APK)</a>
+        </div>
       </div>
     </section>
 
@@ -230,6 +233,9 @@
               <p id="fus-bridge-banner-desc" class="bridge-setup-desc">
                 Web browsers block direct downloads from Samsung's firmware servers. Install a small helper script with Tampermonkey so this page can download firmware directly to your device.
               </p>
+              <div id="bridge-apk-actions" class="bridge-apk-actions" hidden>
+                <a class="btn btn-sm btn-primary" href="samloader.apk" download>Download Android App (APK)</a>
+              </div>
               <button type="button" id="btn-bridge-manual-toggle" class="bridge-manual-summary" aria-expanded="false" aria-controls="bridge-steps-panel" hidden>
                 <svg class="fold-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                   <path d="M8 5l5 5-5 5" stroke-linecap="round" stroke-linejoin="round"/>

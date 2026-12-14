@@ -17,6 +17,7 @@ import { describe, test } from "node:test";
 
 import {
   detectBrowserCapabilities,
+  isAndroid,
   isAndroidAppOutdated,
 } from "../site/app/capabilities.js";
 
@@ -377,6 +378,11 @@ describe("detectBrowserCapabilities", () => {
     assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 1 } }, 1), false);
     assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 1 } }, 2), true);
     assert.equal(isAndroidAppOutdated({ window: { __samloaderAndroidVersion: 0 } }, 1), true);
+
+    assert.equal(isAndroid({ userAgentData: { platform: "Android" } }), true);
+    assert.equal(isAndroid({ userAgentData: { platform: "macOS" } }), false);
+    assert.equal(isAndroid({ userAgent: "Mozilla/5.0 (Linux; Android 14; Pixel 8)" }), true);
+    assert.equal(isAndroid({ userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3)" }), false);
 
     const env = makeEnv({
       userAgent:

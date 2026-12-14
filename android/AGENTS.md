@@ -16,7 +16,9 @@ From `android/`:
 
 Outputs:
 - `android/app/build/outputs/apk/debug/app-debug.apk`
-- `android/app/build/outputs/apk/release/app-release-unsigned.apk`
+- `android/app/build/outputs/apk/release/app-release.apk` (signed with `android/signing.properties`, or debug keystore if absent)
+
+To publish a new signed APK to the website, copy `android/app/build/outputs/apk/release/app-release.apk` to `web/site/samloader.apk`.
 
 ## Testing Locally on an Android Emulator (or Device) via `adb reverse`
 

@@ -21,6 +21,12 @@ export function isAndroidAppOutdated(env = globalThis, minVersion = MIN_ANDROID_
   return v !== undefined && !(Number.isInteger(v) && v >= minVersion);
 }
 
+export function isAndroid(nav = globalThis?.navigator) {
+  const platform = String(nav?.userAgentData?.platform || "");
+  if (platform) return /^Android$/i.test(platform);
+  return /\bAndroid\b/i.test(String(nav?.userAgent || ""));
+}
+
 function detectFlashSupport(nav) {
   return Boolean(nav && ("usb" in nav || "serial" in nav));
 }

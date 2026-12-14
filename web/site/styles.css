@@ -491,6 +491,18 @@ textarea {
   color: var(--md-sys-color-on-surface);
 }
 
+.unsupported-actions,
+.bridge-apk-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.unsupported-list:not([hidden]) + .unsupported-actions {
+  margin-top: 12px;
+}
+
 /* M3 Pill Buttons (Filled, Tonal, Outlined) */
 .btn {
   height: 40px;
