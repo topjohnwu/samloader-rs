@@ -1,0 +1,11 @@
+# Copy this file to signing.properties to sign debug and release APKs
+# with your own keystore (all 4 fields must be set).
+
+# Path to keystore file (absolute or relative to android/)
+storeFile=
+# Keystore password
+storePassword=
+# Key alias in the keystore
+keyAlias=
+# Password of the specified key alias
+keyPassword=
