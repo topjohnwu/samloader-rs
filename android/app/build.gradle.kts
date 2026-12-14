@@ -35,14 +35,14 @@ android {
   namespace = "com.topjohnwu.samloader"
   compileSdk {
     version = release(37) {
-      minorApiLevel = 1
+      minorApiLevel = 2
     }
   }
 
   defaultConfig {
     applicationId = "com.topjohnwu.samloader"
     minSdk = 26
-    targetSdk = 36
+    targetSdk = 37
     versionCode = 1
     versionName = "1.0.0"
 
@@ -75,8 +75,8 @@ android {
   }
 
   compileOptions {
-    sourceCompatibility = JavaVersion.VERSION_17
-    targetCompatibility = JavaVersion.VERSION_17
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
   }
 
   buildFeatures {
@@ -86,11 +86,18 @@ android {
     shaders = false
   }
 
+  dependenciesInfo {
+    includeInApk = false
+    includeInBundle = false
+  }
+
   packaging {
     resources {
       excludes += "/META-INF/{AL2.0,LGPL2.1}"
       excludes += "/META-INF/*.version"
       excludes += "/META-INF/*.kotlin_module"
+      excludes += "/META-INF/com/android/build/gradle/app-metadata.properties"
+      excludes += "/META-INF/version-control-info.textproto"
       excludes += "kotlin/**"
       excludes += "DebugProbesKt.bin"
     }
@@ -98,9 +105,11 @@ android {
 }
 
 kotlin {
-  jvmToolchain(17)
-}
-
-dependencies {
-  implementation(libs.androidx.webkit)
+  compilerOptions {
+    freeCompilerArgs.addAll(
+      "-Xno-param-assertions",
+      "-Xno-call-assertions",
+      "-Xno-receiver-assertions",
+    )
+  }
 }

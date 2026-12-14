@@ -1,9 +1,5 @@
 [versions]
 androidGradlePlugin = "9.5.3"
-androidxWebkit = "1.13.0"
-
-[libraries]
-androidx-webkit = { module = "androidx.webkit:webkit", version.ref = "androidxWebkit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "androidGradlePlugin" }

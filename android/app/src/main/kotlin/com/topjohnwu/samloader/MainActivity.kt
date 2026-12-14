@@ -41,10 +41,6 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
-import androidx.webkit.JavaScriptReplyProxy
-import androidx.webkit.WebMessageCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -61,7 +57,7 @@ class MainActivity : Activity() {
   private lateinit var safBridge: SafBridge
 
   @Volatile
-  private var replyProxy: JavaScriptReplyProxy? = null
+  private var replyProxy: WebViewCompatBridge.ReplyProxy? = null
 
   @Volatile
   private var wakeLockActive = false
@@ -235,11 +231,7 @@ class MainActivity : Activity() {
     return if (isDefaultPort) "$scheme://$host" else "$scheme://$host:$port"
   }
 
-  private fun checkWebViewSupport(): Boolean {
-    return WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
-      WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER) &&
-      WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_ARRAY_BUFFER)
-  }
+  private fun checkWebViewSupport(): Boolean = WebViewCompatBridge.isSupported()
 
   @SuppressLint("SetJavaScriptEnabled")
   private fun configureWebView() {
@@ -266,17 +258,21 @@ class MainActivity : Activity() {
 
     val bridgeScript = assets.open("samloader_bridge.js").bufferedReader().use { it.readText() }
       .replace("/*__SAMLOADER_APP_VERSION__*/ 0", BuildConfig.VERSION_CODE.toString())
-    WebViewCompat.addDocumentStartJavaScript(webView, bridgeScript, allowedOrigins)
+    WebViewCompatBridge.addDocumentStartJavaScript(webView, bridgeScript, allowedOrigins)
 
-    WebViewCompat.addWebMessageListener(
+    WebViewCompatBridge.addWebMessageListener(
       webView,
       "__samloaderNative",
       allowedOrigins,
-    ) { _, message, _, isMainFrame, proxy ->
-      if (!isMainFrame) return@addWebMessageListener
-      replyProxy = proxy
-      handleWebMessage(message)
-    }
+      onString = { text, proxy ->
+        replyProxy = proxy
+        handleTextWebMessage(text)
+      },
+      onBinary = { bytes, proxy ->
+        replyProxy = proxy
+        handleBinaryWebMessage(bytes)
+      },
+    )
 
     webView.webViewClient = object : WebViewClient() {
       override fun shouldInterceptRequest(
@@ -407,62 +403,62 @@ class MainActivity : Activity() {
     }
   }
 
-  private fun handleWebMessage(message: WebMessageCompat) {
+  private fun handleTextWebMessage(text: String) {
     try {
-      when (message.type) {
-        WebMessageCompat.TYPE_STRING -> {
-          val text = message.data ?: return
-          val json = try {
-            JSONObject(text)
-          } catch (_: Throwable) {
-            return
-          }
-          val type = json.optString("type")
-          when {
-            type == "hello" -> {
-              // Reset per-document native state on page load/reload so stale claimed USB
-              // interfaces, open SAF descriptors, or wake locks never leak across reloads.
-              setWakeLockActive(false)
-              fusRelay.resetPage()
-              usbBridge.resetPage()
-              safBridge.resetPage()
-            }
-            type == "fus_prepare" -> handleFusPrepare(json)
-            type == "fus_abort" -> {
-              val reqId = json.optString("reqId")
-              if (reqId.isNotEmpty()) fusRelay.abort(reqId)
-            }
-            type == "wake_lock" -> setWakeLockActive(json.optBoolean("active", false))
-            type == "theme_color" -> applyThemeColor(json.optString("color"))
-            type.startsWith("usb_") -> usbBridge.handleControlMessage(json)
-            type.startsWith("saf_") -> safBridge.handleControlMessage(json)
-          }
+      val json = try {
+        JSONObject(text)
+      } catch (_: Throwable) {
+        return
+      }
+      val type = json.optString("type")
+      when {
+        type == "hello" -> {
+          // Reset per-document native state on page load/reload so stale claimed USB
+          // interfaces, open SAF descriptors, or wake locks never leak across reloads.
+          setWakeLockActive(false)
+          fusRelay.resetPage()
+          usbBridge.resetPage()
+          safBridge.resetPage()
         }
-
-        WebMessageCompat.TYPE_ARRAY_BUFFER -> {
-          val bytes = message.arrayBuffer
-          if (bytes.size < UsbBridge.BIN_REQ_HEADER_SIZE) return
-          val hdr = ByteBuffer.wrap(bytes, 0, UsbBridge.BIN_REQ_HEADER_SIZE)
-            .order(ByteOrder.LITTLE_ENDIAN)
-          val op = hdr.int
-          val reqId = hdr.int
-          val targetId = hdr.int
-          val p1 = hdr.int
-          val p2 = hdr.int
-          val p3 = hdr.int
-          when (op) {
-            UsbBridge.OP_USB_TRANSFER_OUT,
-            UsbBridge.OP_USB_TRANSFER_IN,
-            UsbBridge.OP_USB_CONTROL_OUT,
-            UsbBridge.OP_USB_CONTROL_IN,
-            -> usbBridge.handleBinaryMessage(op, reqId, targetId, p1, p2, bytes)
-
-            SafBridge.OP_SAF_WRITE,
-            SafBridge.OP_SAF_READ,
-            SafBridge.OP_SAVE_BLOB,
-            -> safBridge.handleBinaryMessage(op, reqId, targetId, p1, p2, p3, bytes)
-          }
+        type == "fus_prepare" -> handleFusPrepare(json)
+        type == "fus_abort" -> {
+          val reqId = json.optString("reqId")
+          if (reqId.isNotEmpty()) fusRelay.abort(reqId)
         }
+        type == "wake_lock" -> setWakeLockActive(json.optBoolean("active", false))
+        type == "theme_color" -> applyThemeColor(json.optString("color"))
+        type.startsWith("usb_") -> usbBridge.handleControlMessage(json)
+        type.startsWith("saf_") -> safBridge.handleControlMessage(json)
+      }
+    } catch (e: Throwable) {
+      if (BuildConfig.DEBUG) {
+        Log.e(TAG, "Unhandled error in WebMessage listener", e)
+      }
+    }
+  }
+
+  private fun handleBinaryWebMessage(bytes: ByteArray) {
+    try {
+      if (bytes.size < UsbBridge.BIN_REQ_HEADER_SIZE) return
+      val hdr = ByteBuffer.wrap(bytes, 0, UsbBridge.BIN_REQ_HEADER_SIZE)
+        .order(ByteOrder.LITTLE_ENDIAN)
+      val op = hdr.int
+      val reqId = hdr.int
+      val targetId = hdr.int
+      val p1 = hdr.int
+      val p2 = hdr.int
+      val p3 = hdr.int
+      when (op) {
+        UsbBridge.OP_USB_TRANSFER_OUT,
+        UsbBridge.OP_USB_TRANSFER_IN,
+        UsbBridge.OP_USB_CONTROL_OUT,
+        UsbBridge.OP_USB_CONTROL_IN,
+        -> usbBridge.handleBinaryMessage(op, reqId, targetId, p1, p2, bytes)
+
+        SafBridge.OP_SAF_WRITE,
+        SafBridge.OP_SAF_READ,
+        SafBridge.OP_SAVE_BLOB,
+        -> safBridge.handleBinaryMessage(op, reqId, targetId, p1, p2, p3, bytes)
       }
     } catch (e: Throwable) {
       if (BuildConfig.DEBUG) {
