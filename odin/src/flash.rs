@@ -579,8 +579,8 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
     }
 
     /// Matches images to the entries of `pit_data`, applies overrides, skips and
-    /// size checks, and rewrites vbmeta images. Reading vbmeta images is the only
-    /// input I/O.
+    /// size checks, and rewrites vbmeta images. Reading sparse headers (when
+    /// checking sizes) and vbmeta images is the only input I/O.
     async fn resolve<'p>(
         &mut self,
         pit_data: &'p PitData,
@@ -655,7 +655,7 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
             if !self.options.skip_size_check
                 && let Some(partition_size) = pit_entry.partition_size()
                 && partition_size > 0
-                && image.uncompressed_size() > partition_size
+                && image.expanded_size(&mut self.readers).await > partition_size
             {
                 return Err(FlashError::PartitionTooSmall(
                     pit_entry.partition_name.clone(),

@@ -172,6 +172,20 @@ impl FirmwareImage {
         readers.open(&self.source).await
     }
 
+    /// Logical size of the image in bytes after LZ4 decompression and, for
+    /// Android sparse images, sparse expansion.
+    pub(crate) async fn expanded_size<P, I>(&self, readers: &mut FirmwareReaders<P, I>) -> u64
+    where
+        P: AsyncRead + AsyncSeek + Unpin,
+        I: AsyncRead + AsyncSeek + Unpin,
+    {
+        self.read_prefix(readers, lp::SPARSE_HEADER_SIZE)
+            .await
+            .ok()
+            .and_then(|prefix| lp::sparse_expanded_size(&prefix))
+            .unwrap_or_else(|| self.uncompressed_size())
+    }
+
     /// Reads Samsung's DDP `super_used_size` (in 512-byte sectors) from the
     /// header of a super image, returning `None` if it is absent or cannot be read.
     pub(crate) async fn super_used_size<P, I>(

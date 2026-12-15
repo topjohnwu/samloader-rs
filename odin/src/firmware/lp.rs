@@ -16,8 +16,54 @@
 //! in Android Logical Partition (`super.img`) images.
 
 const SPARSE_HEADER_MAGIC: u32 = 0xed26_ff3a;
+pub(crate) const SPARSE_HEADER_SIZE: usize = 28;
 const CHUNK_RAW: u16 = 0xcac1;
 const CHUNK_FILL: u16 = 0xcac2;
+
+struct SparseHeader {
+    file_hdr_sz: usize,
+    chunk_hdr_sz: usize,
+    blk_sz: u32,
+    total_blks: u32,
+}
+
+impl SparseHeader {
+    fn parse(data: &[u8]) -> Option<Self> {
+        if data.len() < SPARSE_HEADER_SIZE {
+            return None;
+        }
+        let magic = u32::from_le_bytes(data[0..4].try_into().ok()?);
+        let major = u16::from_le_bytes(data[4..6].try_into().ok()?);
+        let file_hdr_sz = u16::from_le_bytes(data[8..10].try_into().ok()?) as usize;
+        let chunk_hdr_sz = u16::from_le_bytes(data[10..12].try_into().ok()?) as usize;
+        let blk_sz = u32::from_le_bytes(data[12..16].try_into().ok()?);
+        let total_blks = u32::from_le_bytes(data[16..20].try_into().ok()?);
+
+        if magic != SPARSE_HEADER_MAGIC
+            || major != 1
+            || file_hdr_sz < SPARSE_HEADER_SIZE
+            || chunk_hdr_sz < 12
+            || blk_sz == 0
+            || !blk_sz.is_multiple_of(4)
+        {
+            return None;
+        }
+
+        Some(Self {
+            file_hdr_sz,
+            chunk_hdr_sz,
+            blk_sz,
+            total_blks,
+        })
+    }
+}
+
+/// Returns the logical expanded size (`blk_sz * total_blks`) of an Android
+/// sparse image header, or `None` if `data` does not start with one.
+pub(crate) fn sparse_expanded_size(data: &[u8]) -> Option<u64> {
+    let h = SparseHeader::parse(data)?;
+    Some(u64::from(h.blk_sz) * u64::from(h.total_blks))
+}
 
 const LP_METADATA_GEOMETRY_MAGIC: u32 = 0x616c_4467; // "gDla"
 
@@ -32,13 +78,8 @@ pub(crate) const SUPER_METADATA_PREFIX_SIZE: usize = 16 * 1024;
 /// Inspects the raw or sparse bytes at the start of a `super.img` and extracts
 /// Samsung's non-standard DDP `super_used_size` (in 512-byte sectors), if present.
 pub(crate) fn inspect_super_bytes(data: &[u8]) -> Option<u32> {
-    if data.len() < 4 {
-        return None;
-    }
-
-    let magic = u32::from_le_bytes(data[0..4].try_into().ok()?);
-    if magic == SPARSE_HEADER_MAGIC {
-        let logical_data = unsparse_prefix(data, REQUIRED_LOGICAL_SIZE)?;
+    if let Some(header) = SparseHeader::parse(data) {
+        let logical_data = unsparse_prefix(data, header, REQUIRED_LOGICAL_SIZE)?;
         parse_super_used_size(&logical_data)
     } else {
         parse_super_used_size(data)
@@ -46,16 +87,16 @@ pub(crate) fn inspect_super_bytes(data: &[u8]) -> Option<u32> {
 }
 
 /// Unsparses only the prefix of a sparse image up to `target_size` bytes.
-fn unsparse_prefix(data: &[u8], target_size: usize) -> Option<Vec<u8>> {
-    if data.len() < 28 {
-        return None;
-    }
+fn unsparse_prefix(data: &[u8], header: SparseHeader, target_size: usize) -> Option<Vec<u8>> {
+    let SparseHeader {
+        file_hdr_sz,
+        chunk_hdr_sz,
+        blk_sz,
+        ..
+    } = header;
+    let blk_sz = blk_sz as usize;
 
-    let file_hdr_sz = u16::from_le_bytes(data[8..10].try_into().ok()?) as usize;
-    let chunk_hdr_sz = u16::from_le_bytes(data[10..12].try_into().ok()?) as usize;
-    let blk_sz = u32::from_le_bytes(data[12..16].try_into().ok()?) as usize;
-
-    if blk_sz == 0 || chunk_hdr_sz < 12 || file_hdr_sz < 28 || data.len() < file_hdr_sz {
+    if data.len() < file_hdr_sz {
         return None;
     }
 
@@ -148,22 +189,25 @@ pub(crate) mod tests {
         raw
     }
 
+    pub(crate) fn build_test_sparse_header(
+        blk_sz: u32,
+        total_blks: u32,
+    ) -> [u8; SPARSE_HEADER_SIZE] {
+        let mut header = [0u8; SPARSE_HEADER_SIZE];
+        header[0..4].copy_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes());
+        header[4..6].copy_from_slice(&1u16.to_le_bytes());
+        header[8..10].copy_from_slice(&(SPARSE_HEADER_SIZE as u16).to_le_bytes());
+        header[10..12].copy_from_slice(&12u16.to_le_bytes());
+        header[12..16].copy_from_slice(&blk_sz.to_le_bytes());
+        header[16..20].copy_from_slice(&total_blks.to_le_bytes());
+        header
+    }
+
     fn build_test_sparse_image(raw_payload: &[u8]) -> Vec<u8> {
         let blk_sz = 4096usize;
         let chunks: Vec<&[u8]> = raw_payload.chunks(blk_sz).collect();
-        let total_blks = chunks.len() as u32;
-        let mut sparse = Vec::new();
-
-        // Sparse header (28 bytes)
-        sparse.extend_from_slice(&SPARSE_HEADER_MAGIC.to_le_bytes()); // magic
-        sparse.extend_from_slice(&1u16.to_le_bytes()); // major
-        sparse.extend_from_slice(&0u16.to_le_bytes()); // minor
-        sparse.extend_from_slice(&28u16.to_le_bytes()); // file_hdr_sz
-        sparse.extend_from_slice(&12u16.to_le_bytes()); // chunk_hdr_sz
-        sparse.extend_from_slice(&(blk_sz as u32).to_le_bytes()); // blk_sz
-        sparse.extend_from_slice(&total_blks.to_le_bytes()); // total_blks
-        sparse.extend_from_slice(&(chunks.len() as u32).to_le_bytes()); // total_chunks
-        sparse.extend_from_slice(&0u32.to_le_bytes()); // image_checksum
+        let mut sparse = build_test_sparse_header(blk_sz as u32, chunks.len() as u32).to_vec();
+        sparse[20..24].copy_from_slice(&(chunks.len() as u32).to_le_bytes()); // total_chunks
 
         // Emit one 4 KiB RAW chunk per block, matching Samsung's super.img layout
         // where chunk 0 holds 0x0000..0x0fff and chunk 1 starts at 0x1000.
@@ -194,5 +238,19 @@ pub(crate) mod tests {
 
         let non_ddp_sparse = build_test_sparse_image(&non_ddp_raw);
         assert_eq!(inspect_super_bytes(&non_ddp_sparse), None);
+    }
+
+    #[test]
+    fn test_sparse_expanded_size() {
+        assert_eq!(
+            sparse_expanded_size(&build_test_sparse_header(4096, 2_000_000)),
+            Some(8_192_000_000)
+        );
+        assert_eq!(sparse_expanded_size(&[0x5a; SPARSE_HEADER_SIZE]), None);
+        assert_eq!(
+            sparse_expanded_size(&build_test_sparse_header(4096, 1)[..12]),
+            None
+        );
+        assert_eq!(sparse_expanded_size(&build_test_sparse_header(0, 1)), None);
     }
 }

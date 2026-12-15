@@ -1194,3 +1194,41 @@ fn test_partition_roles() {
         assert!(!entry.is_vbmeta() && !entry.is_top_level_vbmeta(), "{name}");
     }
 }
+
+#[test]
+fn test_resolve_checks_android_sparse_expanded_size() {
+    use crate::firmware::lp::tests::build_test_sparse_header;
+
+    let pit_data = ab_pit_data();
+    let boot_blocks =
+        u32::try_from(find_entry(&pit_data, "BOOT_A").partition_size().unwrap() / 4096).unwrap();
+    let fitting = build_test_sparse_header(4096, boot_blocks);
+    let oversized = build_test_sparse_header(4096, boot_blocks + 1);
+    let (oversized_lz4, _) = lz4_compress(&oversized);
+
+    let resolve = |part: &str, file: &str, data: &[u8], skip_size_check: bool| {
+        futures::executor::block_on(async {
+            let mut prepared = FlashRequest::new()
+                .skip_size_check(skip_size_check)
+                .partitions([(PartitionTarget::Name(part.into()), file, Cursor::new(data))])
+                .prepare()
+                .await
+                .unwrap();
+            prepared.resolve(&pit_data, true).await.map(|_| ())
+        })
+    };
+
+    // Raw and LZ4-wrapped sparse images whose expanded size exceeds BOOT_A fail
+    assert!(matches!(
+        resolve("BOOT_A", "boot.img", &oversized, false),
+        Err(FlashError::PartitionTooSmall(name)) if name == "BOOT_A"
+    ));
+    assert!(matches!(
+        resolve("BOOT_A", "boot.img.lz4", &oversized_lz4, false),
+        Err(FlashError::PartitionTooSmall(name)) if name == "BOOT_A"
+    ));
+    // Exact fit, --skip-size-check, and grow-to-end USERDATA (block_count == 0) pass
+    assert!(resolve("BOOT_A", "boot.img", &fitting, false).is_ok());
+    assert!(resolve("BOOT_A", "boot.img.lz4", &oversized_lz4, true).is_ok());
+    assert!(resolve("USERDATA", "userdata.img", &oversized, false).is_ok());
+}
