@@ -2,6 +2,26 @@
 
 An all-in-one Samsung firmware download and flash tool.
 
+## Features
+
+- Combines Samsung FUS firmware lookup, downloading, verification, and Odin flashing in a shared Rust core powering the CLI, Web App (WebAssembly), and Android App.
+- Downloads firmware over parallel connections with resumable checkpoints, on-the-fly decryption, and selective component extraction (`BL`, `AP`, `CP`, `CSC` / `HOME_CSC`, `USERDATA`) without downloading or storing the entire encrypted archive first.
+- Processes official `.tar` / `.tar.md5` firmware packages in-memory with MD5 verification and transmits raw LZ4-compressed images directly to supported devices to minimize disk I/O and USB transfer time.
+- Supports advanced Odin flashing operations including raw/auto-matched partition images, AVB `vbmeta` flag patching (disable dm-verity and AVB verification), PIT dumping/flashing, NAND erase, and CSC/sales code updates.
+- Queries Download Mode device diagnostics (DVIF) and reboots Normal Mode devices into Download Mode over AT.
+
+## CLI
+
+A native CLI executable is available for Linux, macOS, and Windows.
+
+If you have a working Rust toolchain installed, you can install with:
+
+```bash
+cargo install samloader
+```
+
+Prebuilt executables for are also available in the [latest GitHub release](https://github.com/topjohnwu/samloader-rs/releases/latest).
+
 ```
 Usage: samloader [OPTIONS] <COMMAND>
 
@@ -24,27 +44,17 @@ Options:
   -V, --version                    Print version
 ```
 
-## Features
-
-- Combines firmware downloading, verification, and Odin flashing into a single cross-platform utility for Linux, macOS, and Windows.
-- Downloads firmware over multiple parallel connections (default: 8) with resumable checkpoints, on-the-fly decryption, and selective component extraction (`--select bl,ap,cp,home_csc,...`) without downloading or storing the entire encrypted archive first.
-- Processes official `.tar` / `.tar.md5` firmware packages in-memory with MD5 verification and transmits raw LZ4-compressed images directly to supported devices to minimize disk I/O and USB transfer time.
-- Supports advanced Odin flashing operations including raw/auto-matched partition images, partition skipping (`--skip`), AVB `vbmeta` flag patching (`--disable-verity`, `--disable-verification`), PIT dumping/flashing, NAND erase, and CSC/sales code updates (`--csc-code`).
-- Queries Download Mode device diagnostics (`detect`, including `odin4 -i`-compatible `--json` output) and reboots normal-mode devices into Download Mode over AT (`reboot-download`).
-
 ## Web App
 
-You can also use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as an offline-capable PWA. It runs via WebAssembly with WebUSB and Web Serial (`vcom`) across desktop Chromium, Android Chrome, and Desktop Firefox 151+ for local flashing, plus optional Samsung FUS firmware lookup, download, and **Download & Flash** via a Tampermonkey userscript on desktop Chromium and extension-capable Android browsers (such as Edge for Android). See [web/README.md](web/README.md) for full details and browser compatibility.
+Use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as a PWA for offline use. Powered by WebAssembly, it supports local flashing via WebUSB or Web Serial (`vcom`) on desktop and Android Chromium browsers as well as desktop Firefox 151+. On desktop and extension-capable Android Chromium browsers (such as Edge), pairing it with a Tampermonkey userscript also unlocks Samsung FUS firmware lookup, downloads, and **Download & Flash**.
 
-## Install
+See [web/README.md](web/README.md) for full details and browser compatibility.
 
-If you have a working Rust toolchain installed, you can install with:
+## Android App
 
-```bash
-cargo install samloader
-```
+For Android 8.0+ (with Android System WebView 116+), an ultra-thin (~60 KB) WebView wrapper APK is available: **[samloader.apk](https://topjohnwu.github.io/samloader-rs/samloader.apk)**.
 
-Prebuilt executables for Linux, macOS, and Windows are also available in the [latest GitHub release](https://github.com/topjohnwu/samloader-rs/releases/latest).
+It runs the web app with offline Service Worker caching and natively bridges Samsung FUS downloads, USB OTG flashing (`UsbManager`), and Storage Access Framework (SAF) folder access — no Tampermonkey or specific browser required. Because it loads the live web app directly, it automatically picks up updates as soon as the web app is updated without needing to reinstall the APK.
 
 ## License & Acknowledgements
 
