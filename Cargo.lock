@@ -1386,7 +1386,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "samloader"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "cfg-if",
  "clap",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-fus"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes",
  "binrw",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-odin"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "async-trait",
  "binrw",
@@ -1444,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-pit"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -1452,7 +1452,7 @@ dependencies = [
 
 [[package]]
 name = "samloader-web"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "futures",
  "futures-timer",
@@ -2238,7 +2238,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "clap",

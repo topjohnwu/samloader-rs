@@ -10,16 +10,16 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "3.0.0"
+version = "3.0.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/topjohnwu/samloader-rs"
 readme = "README.md"
 
 [workspace.dependencies]
-samloader-fus = { version = "3.0.0", path = "fus" }
-samloader-pit = { version = "3.0.0", path = "pit" }
-samloader-odin = { version = "3.0.0", path = "odin" }
+samloader-fus = { version = "3.0.1", path = "fus" }
+samloader-pit = { version = "3.0.1", path = "pit" }
+samloader-odin = { version = "3.0.1", path = "odin" }
 reqwest = "0.13"
 tokio = "1"
 aes = "0.9"
