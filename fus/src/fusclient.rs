@@ -22,8 +22,6 @@ use crate::error::{Error, HttpError, Result};
 use crate::http::ReqwestClient;
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ensure_success};
 use crate::{auth, xml};
-use aes::cipher::BlockModeDecrypt;
-use aes::cipher::inout::InOutBuf;
 use futures::io::{AsyncRead, AsyncReadExt};
 use futures::lock::Mutex as AsyncMutex;
 use std::io;
@@ -311,8 +309,7 @@ impl<C: HttpClient> DownloadSession<C> {
         resp.into_reader().read_exact(&mut block).await?;
 
         let mut dec = decryptor(&self.info.key);
-        let (blocks, _) = InOutBuf::from(&mut block[..]).into_chunks();
-        dec.decrypt_blocks_inout(blocks);
+        dec.decrypt_in_place(&mut block);
 
         let pad = 16 - unpadded_block_len(&block);
         Ok(enc_size - pad as u64)

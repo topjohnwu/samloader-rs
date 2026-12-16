@@ -91,7 +91,7 @@ export const state = {
   serverInspect: null,
   archiveRows: [],
   serverOutputMode: "entries",
-  serverConcurrency: 6,
+  serverConcurrency: 4,
   opfsCache: null,
   lastDownloadedDir: null,
 };

@@ -621,7 +621,7 @@ export function setupServerPanel() {
   state.serverRegion = getLookupRegion();
 
   const savedConcurrency = Number(readStorage(STORAGE_CONCURRENCY));
-  if (savedConcurrency >= 1 && savedConcurrency <= 6) {
+  if (savedConcurrency >= 1 && savedConcurrency <= 4) {
     state.serverConcurrency = savedConcurrency;
   }
   if (concurrencySelect) {
@@ -871,7 +871,7 @@ export function setupServerPanel() {
 
   concurrencySelect?.addEventListener("change", () => {
     const val = Number(concurrencySelect.value);
-    if (val >= 1 && val <= 6) {
+    if (val >= 1 && val <= 4) {
       state.serverConcurrency = val;
       writeStorage(STORAGE_CONCURRENCY, val);
     }

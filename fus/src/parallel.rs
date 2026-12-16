@@ -34,7 +34,7 @@ const BLOCK_SIZE: usize = 2 * 1024 * 1024;
 #[cfg(test)]
 const BLOCK_SIZE: usize = 64 * 1024;
 
-const TARGET_TASK_BLOCKS: u64 = 12; // 12 x 2 MiB = 24 MiB per sub-range fetch
+const TARGET_TASK_BLOCKS: u64 = 16; // 16 x 2 MiB = 32 MiB per sub-range fetch
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_WINDOW_BLOCKS: u64 = 512; // 1 GiB max sliding window on native
@@ -192,7 +192,7 @@ impl<S: DataSource + 'static> ParallelDataSource<S> {
 
         // 1.5x wave window (`1.5 * n_workers * TARGET_TASK_BLOCKS`) provides 0.5x
         // wave slack so normal per-connection jitter never stalls or triggers premature
-        // socket-closing steals, while keeping -j 8 at 288 MiB (216 MiB at WASM K=6).
+        // socket-closing steals, keeping -j 8 at 384 MiB (192 MiB at WASM K=4).
         let window_blocks = ((n_workers as u64)
             .saturating_mul(TARGET_TASK_BLOCKS)
             .saturating_mul(3)
@@ -1546,11 +1546,13 @@ mod tests {
 
     #[test]
     fn test_sliding_window_backpressure_and_midstream_stealing() {
-        // 48 blocks with concurrency = 2 -> window_blocks = 36 (< 48).
-        // Worker 0 crawls on [0..12) while Worker 1 fills the sliding window and then hits
+        // 4 waves (64 blocks) with concurrency = 2 -> window_blocks = 48 (< 64).
+        // Worker 0 crawls on [0..16) while Worker 1 fills the sliding window and then hits
         // backpressure (avail_in_window < step) while next_dispatch_blk < total_blks (!is_endgame),
         // triggering non-endgame head-of-line work-stealing/hedging and multi-wave advancement.
-        let payload: Vec<u8> = (0..(48 * BLOCK_SIZE))
+        let total_blocks = (4 * TARGET_TASK_BLOCKS) as usize;
+        let expected_window = 3 * TARGET_TASK_BLOCKS;
+        let payload: Vec<u8> = (0..(total_blocks * BLOCK_SIZE))
             .map(|i| ((i * 13) % 253) as u8)
             .collect();
         let src = ChaosSource::exact(payload.clone(), ChaosMode::SlowFirstWorker);
@@ -1561,7 +1563,7 @@ mod tests {
         block_on_tokio(async {
             let mut reader = parallel.start_reader(..);
             let core = Arc::clone(reader.core.as_ref().unwrap());
-            assert_eq!(core.window_blocks, 36);
+            assert_eq!(core.window_blocks, expected_window);
             assert!(core.state.lock().unwrap().scheduler.total_blks > core.window_blocks);
 
             let mut out = Vec::with_capacity(payload.len());
@@ -1569,7 +1571,7 @@ mod tests {
             tokio::task::yield_now().await;
             assert_eq!(out, payload);
 
-            // 48 blocks / 12 blocks-per-wave = 4 base waves; > 4 requests proves stealing/hedging.
+            // 4 base tasks (4 * TARGET_TASK_BLOCKS / TARGET_TASK_BLOCKS); > 4 proves stealing/hedging.
             assert!(reqs.lock().unwrap().len() > 4);
             let wire = obs.wire_bytes.load(Ordering::Relaxed);
             let net = obs.net_bytes.load(Ordering::Relaxed);

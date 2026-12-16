@@ -38,9 +38,9 @@ use web_sys::AbortSignal;
 const CHECKPOINT_INTERVAL: u64 = 128 * 1024 * 1024;
 const CHECKPOINT_MAX_WAIT: Duration = Duration::from_secs(15);
 const PROGRESS_THROTTLE_MS: f64 = 100.0;
-const DEFAULT_CONCURRENCY: usize = 6;
+const DEFAULT_CONCURRENCY: usize = 4;
 const MIN_CONCURRENCY: usize = 1;
-const MAX_CONCURRENCY: usize = 6;
+const MAX_CONCURRENCY: usize = 4;
 const CANCELLED_ERR: &str = "Download cancelled";
 
 fn format_hex_16(bytes: &[u8; 16]) -> String {
@@ -77,7 +77,7 @@ pub struct FusDownloadOptions {
     /// Optional list of archive entry names to extract when `mode` is `"entries"`.
     #[wasm_bindgen(getter_with_clone, js_name = entryNames)]
     pub entry_names: Option<Vec<String>>,
-    /// Parallel HTTP connection count (clamped to `1..=6`, defaults to `6`).
+    /// Parallel HTTP connection count (clamped to `1..=4`, defaults to `4`).
     pub concurrency: Option<f64>,
     /// Overwrites existing complete files and discards any partial download.
     pub force: bool,
