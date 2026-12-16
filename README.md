@@ -20,7 +20,7 @@ If you have a working Rust toolchain installed, you can install with:
 cargo install samloader
 ```
 
-Prebuilt executables for are also available in the [latest GitHub release](https://github.com/topjohnwu/samloader-rs/releases/latest).
+Prebuilt executables are also available in the [latest GitHub release](https://github.com/topjohnwu/samloader-rs/releases/latest).
 
 ```
 Usage: samloader [OPTIONS] <COMMAND>
