@@ -40,9 +40,11 @@ const CHECKPOINT_MAX_WAIT: Duration = Duration::from_secs(15);
 const PROGRESS_THROTTLE_MS: f64 = 100.0;
 const DEFAULT_CONCURRENCY: usize = 4;
 const MIN_CONCURRENCY: usize = 1;
-const MAX_CONCURRENCY: usize = 4;
+const MAX_BUFFERED_CONCURRENCY: usize = 4;
+const MAX_STREAM_CONCURRENCY: usize = 8;
 const BUFFERED_MIN_TASK_BLOCKS: u64 = 1; // 2 MiB initial sub-range for buffered transports
 const BUFFERED_MAX_TASK_BLOCKS: u64 = 16; // 32 MiB max sub-range for buffered transports
+const STREAM_TASK_BLOCKS: u64 = 8; // 16 MiB streaming sub-range (192 MiB 1.5x window at K=8)
 const CANCELLED_ERR: &str = "Download cancelled";
 
 fn format_hex_16(bytes: &[u8; 16]) -> String {
@@ -79,10 +81,12 @@ pub struct FusDownloadOptions {
     /// Optional list of archive entry names to extract when `mode` is `"entries"`.
     #[wasm_bindgen(getter_with_clone, js_name = entryNames)]
     pub entry_names: Option<Vec<String>>,
-    /// Parallel HTTP connection count (clamped to `1..=4`, defaults to `4`).
+    /// Parallel HTTP connection count (defaults to `4`; clamped to `1..=4` when
+    /// `buffered` is true, or `1..=8` for native streaming bridges such as Android
+    /// WebView).
     pub concurrency: Option<f64>,
     /// Use adaptive 2-32 MiB sub-ranges for buffered (`responseType: "arraybuffer"`)
-    /// transports (e.g. Tampermonkey MV3) instead of fixed 32 MiB streaming ranges.
+    /// transports (e.g. Tampermonkey MV3) instead of fixed 16 MiB streaming ranges.
     pub buffered: bool,
     /// Overwrites existing complete files and discards any partial download.
     pub force: bool,
@@ -133,6 +137,11 @@ impl ParsedDownloadOptions {
                 )));
             }
         };
+        let max_concurrency = if opts.buffered {
+            MAX_BUFFERED_CONCURRENCY
+        } else {
+            MAX_STREAM_CONCURRENCY
+        };
         let concurrency = match opts.concurrency {
             Some(n) => {
                 if !n.is_finite() {
@@ -140,7 +149,7 @@ impl ParsedDownloadOptions {
                         "Parameter 'concurrency' must be a finite number",
                     ));
                 }
-                (n.round() as i64).clamp(MIN_CONCURRENCY as i64, MAX_CONCURRENCY as i64) as usize
+                (n.round() as i64).clamp(MIN_CONCURRENCY as i64, max_concurrency as i64) as usize
             }
             None => DEFAULT_CONCURRENCY,
         };
@@ -764,12 +773,13 @@ pub async fn fus_download(
                 let decrypted_size = session.size();
                 progress.overall_total.set(decrypted_size);
 
-                let mut parallel = ParallelDataSource::new(session, parsed.concurrency)
-                    .with_observer(Arc::clone(&progress));
-                if parsed.buffered {
-                    parallel = parallel
-                        .with_task_blocks(BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS);
-                }
+                let parallel = ParallelDataSource::new(session, parsed.concurrency)
+                    .with_observer(Arc::clone(&progress))
+                    .with_task_blocks(if parsed.buffered {
+                        BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS
+                    } else {
+                        STREAM_TASK_BLOCKS..=STREAM_TASK_BLOCKS
+                    });
 
                 let ctx = TransferContext {
                     storage: &storage,
@@ -787,12 +797,13 @@ pub async fn fus_download(
             let progress = ProgressState::new_arc(0, 0, on_progress);
 
             let session = run_cancellable(&cancel, client.init_download(info)).await?;
-            let mut parallel = ParallelDataSource::new(session, parsed.concurrency)
-                .with_observer(Arc::clone(&progress));
-            if parsed.buffered {
-                parallel =
-                    parallel.with_task_blocks(BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS);
-            }
+            let parallel = ParallelDataSource::new(session, parsed.concurrency)
+                .with_observer(Arc::clone(&progress))
+                .with_task_blocks(if parsed.buffered {
+                    BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS
+                } else {
+                    STREAM_TASK_BLOCKS..=STREAM_TASK_BLOCKS
+                });
             let archive = run_cancellable(&cancel, ZipArchive::open(parallel)).await?;
 
             let selected = select_entries_by_name(&archive, parsed.entry_names.as_deref())

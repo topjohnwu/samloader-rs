@@ -621,15 +621,13 @@ export function setupServerPanel() {
   state.serverRegion = getLookupRegion();
 
   const savedConcurrency = Number(readStorage(STORAGE_CONCURRENCY));
-  if (savedConcurrency >= 1 && savedConcurrency <= 4) {
+  if (Number.isInteger(savedConcurrency) && savedConcurrency >= 1) {
     state.serverConcurrency = savedConcurrency;
-  }
-  if (concurrencySelect) {
-    concurrencySelect.value = String(state.serverConcurrency);
   }
 
   let lastBridge = null;
   let lastCaps = null;
+  let lastMaxConcurrency = concurrencySelect ? concurrencySelect.options.length : 0;
   let lastHistory = undefined;
   let lastInspect = undefined;
   let lastOutputMode = null;
@@ -639,6 +637,20 @@ export function setupServerPanel() {
 
   const render = (s, d) => {
     if (serverPanel) serverPanel.hidden = !d.isServer;
+
+    if (concurrencySelect) {
+      if (d.maxServerConcurrency !== lastMaxConcurrency) {
+        concurrencySelect.replaceChildren();
+        for (let i = 1; i <= d.maxServerConcurrency; i++) {
+          const opt = document.createElement("option");
+          opt.value = String(i);
+          opt.textContent = String(i);
+          concurrencySelect.appendChild(opt);
+        }
+        lastMaxConcurrency = d.maxServerConcurrency;
+      }
+      concurrencySelect.value = String(d.serverConcurrency);
+    }
 
     if (s.dvifQuerySeq !== lastDvifSeq) {
       lastDvifSeq = s.dvifQuerySeq;
@@ -871,9 +883,11 @@ export function setupServerPanel() {
 
   concurrencySelect?.addEventListener("change", () => {
     const val = Number(concurrencySelect.value);
-    if (val >= 1 && val <= 4) {
+    const maxConcurrency = getDerivedState(state).maxServerConcurrency;
+    if (Number.isInteger(val) && val >= 1 && val <= maxConcurrency) {
       state.serverConcurrency = val;
       writeStorage(STORAGE_CONCURRENCY, val);
+      notifyStateChange();
     }
   });
 

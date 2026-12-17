@@ -25,7 +25,7 @@ import {
   getOpfsCacheInfo,
 } from "./opfs.js";
 import { loadFilesIntoSlots } from "./slots.js";
-import { COMPONENT_META, notifyStateChange, state } from "./state.js";
+import { COMPONENT_META, getDerivedState, notifyStateChange, state } from "./state.js";
 
 export async function mapEntriesToOdinSlots(
   entries,
@@ -343,7 +343,7 @@ export async function executeDownloadOnly({ selectedEntries = [], pickDirectory,
               version,
               mode,
               entryNames: mode === "entries" ? selectedEntries.map((e) => e.name) : undefined,
-              concurrency: state.serverConcurrency,
+              concurrency: getDerivedState(state).serverConcurrency,
               buffered: !state.fusBridge.builtin,
               force: false,
             },
@@ -455,7 +455,7 @@ export async function executeDownloadAndFlash({
               version,
               mode: "entries",
               entryNames: odinEntries.map((e) => e.name),
-              concurrency: state.serverConcurrency,
+              concurrency: getDerivedState(state).serverConcurrency,
               buffered: !state.fusBridge.builtin,
               force: false,
             },

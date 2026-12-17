@@ -291,6 +291,8 @@ export async function fusInspectFirmware(model, region, version, transport) {
 /**
  * Downloads and decrypts (or extracts) firmware from FUS into the specified browser storage target.
  * @param {{ model: string, region: string, version: string, mode: "zip" | "entries", entryNames?: string[], concurrency?: number, buffered?: boolean, force?: boolean }} params
+ *   `concurrency` defaults to `4` (clamped to `1..=4` when `buffered` is `true`, or `1..=8` when `false`).
+ *   `buffered` defaults to `false` (fixed 16 MiB streaming ranges; set `true` for adaptive 2-32 MiB ranges on buffered transports).
  * @param {{ kind: "opfs" | "directory", buildKey?: string, meta?: object, dirHandle?: FileSystemDirectoryHandle }} target
  * @param {Function} transport JS HTTP transport callback
  * @param {(event: object) => void} onProgress Progress/warning callback

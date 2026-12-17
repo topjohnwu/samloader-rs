@@ -91,7 +91,7 @@ export const state = {
   serverInspect: null,
   archiveRows: [],
   serverOutputMode: "entries",
-  serverConcurrency: 4,
+  serverConcurrency: null, // Raw user preference (null = use transport default)
   opfsCache: null,
   lastDownloadedDir: null,
 };
@@ -228,6 +228,12 @@ export function getDerivedState(s = state) {
     }
   }
 
+  const maxServerConcurrency = s.fusBridge?.connected && s.fusBridge?.builtin ? 8 : 4;
+  const serverConcurrency =
+    Number.isInteger(s.serverConcurrency) && s.serverConcurrency >= 1
+      ? Math.min(s.serverConcurrency, maxServerConcurrency)
+      : maxServerConcurrency;
+
   const activeAdvancedLabels = [];
   if (s.slots.PIT) activeAdvancedLabels.push("PIT");
   if (salesCodeTrimmed) activeAdvancedLabels.push(`CSC ${salesCodeTrimmed.toUpperCase()}`);
@@ -246,6 +252,8 @@ export function getDerivedState(s = state) {
     hasDownloadDevice,
     hasNormalDevice,
     bridgeReady,
+    maxServerConcurrency,
+    serverConcurrency,
     serverBusy,
     hasLocalSelection,
     hasLocalAction,

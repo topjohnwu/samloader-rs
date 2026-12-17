@@ -217,6 +217,48 @@ describe("getDerivedState", () => {
     ]);
   });
 
+  test("derives maxServerConcurrency and clamped serverConcurrency across bridge modes", () => {
+    // Unchecked default bridge -> browser cap (4), unset preference defaults to 4
+    const unchecked = getDerivedState(makeState());
+    assert.equal(unchecked.maxServerConcurrency, 4);
+    assert.equal(unchecked.serverConcurrency, 4);
+
+    // Disconnected builtin flag must not unlock 8 connections
+    const disconnectedBuiltin = getDerivedState(
+      makeState({
+        fusBridge: { checked: true, connected: false, version: "1.0.0", outdated: false, builtin: true },
+        serverConcurrency: 8,
+      })
+    );
+    assert.equal(disconnectedBuiltin.maxServerConcurrency, 4);
+    assert.equal(disconnectedBuiltin.serverConcurrency, 4);
+
+    // Connected Tampermonkey bridge -> max 4, preserves 1..4, clamps 5..8 to 4
+    const browserBridge = { checked: true, connected: true, version: "1.0.0", outdated: false, builtin: false };
+    assert.equal(getDerivedState(makeState({ fusBridge: browserBridge, serverConcurrency: null })).serverConcurrency, 4);
+    assert.equal(getDerivedState(makeState({ fusBridge: browserBridge, serverConcurrency: 2 })).serverConcurrency, 2);
+    assert.equal(getDerivedState(makeState({ fusBridge: browserBridge, serverConcurrency: 6 })).serverConcurrency, 4);
+
+    // Connected Android builtin bridge -> max 8, unset defaults to 8, preserves 1..8, clamps >8 to 8
+    const androidBridge = { checked: true, connected: true, version: "1.0.0", outdated: false, builtin: true };
+    assert.equal(getDerivedState(makeState({ fusBridge: androidBridge })).maxServerConcurrency, 8);
+    assert.equal(getDerivedState(makeState({ fusBridge: androidBridge, serverConcurrency: null })).serverConcurrency, 8);
+    assert.equal(getDerivedState(makeState({ fusBridge: androidBridge, serverConcurrency: 6 })).serverConcurrency, 6);
+    assert.equal(getDerivedState(makeState({ fusBridge: androidBridge, serverConcurrency: 12 })).serverConcurrency, 8);
+
+    // Invalid preference values fall back to maxServerConcurrency
+    for (const invalid of [0, -1, 4.5, Number.NaN, "4"]) {
+      assert.equal(
+        getDerivedState(makeState({ fusBridge: androidBridge, serverConcurrency: invalid })).serverConcurrency,
+        8
+      );
+      assert.equal(
+        getDerivedState(makeState({ fusBridge: browserBridge, serverConcurrency: invalid })).serverConcurrency,
+        4
+      );
+    }
+  });
+
   test("batches state notifications per microtask", async () => {
     let calls = 0;
     const unsub = subscribe(() => {

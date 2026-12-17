@@ -172,7 +172,7 @@ impl<S: DataSource> ParallelDataSource<S> {
     }
 
     /// Configures per-request sub-range size bounds in internal 2 MiB blocks
-    /// (clamped to `1..=MAX_WINDOW_BLOCKS`, i.e. up to 128 on `wasm32` / 512 on native).
+    /// (clamped to `1..=MAX_WINDOW_BLOCKS`, i.e. up to 144 on `wasm32` / 512 on native).
     ///
     /// When `start < end`, workers start at `start` blocks and dynamically scale
     /// up toward `end` blocks based on measured per-connection throughput
@@ -214,7 +214,7 @@ impl<S: DataSource + 'static> ParallelDataSource<S> {
 
         // 1.5x wave window (`1.5 * n_workers * max_task_blocks`) provides 0.5x
         // wave slack so normal per-connection jitter never stalls or triggers premature
-        // socket-closing steals, keeping -j 8 at 384 MiB (192 MiB at WASM K=4).
+        // socket-closing steals, keeping -j 8 at 384 MiB (192 MiB at K=4).
         let window_blocks = ((n_workers as u64)
             .saturating_mul(self.max_task_blocks)
             .saturating_mul(3)
