@@ -41,6 +41,8 @@ const PROGRESS_THROTTLE_MS: f64 = 100.0;
 const DEFAULT_CONCURRENCY: usize = 4;
 const MIN_CONCURRENCY: usize = 1;
 const MAX_CONCURRENCY: usize = 4;
+const BUFFERED_MIN_TASK_BLOCKS: u64 = 1; // 2 MiB initial sub-range for buffered transports
+const BUFFERED_MAX_TASK_BLOCKS: u64 = 16; // 32 MiB max sub-range for buffered transports
 const CANCELLED_ERR: &str = "Download cancelled";
 
 fn format_hex_16(bytes: &[u8; 16]) -> String {
@@ -79,6 +81,9 @@ pub struct FusDownloadOptions {
     pub entry_names: Option<Vec<String>>,
     /// Parallel HTTP connection count (clamped to `1..=4`, defaults to `4`).
     pub concurrency: Option<f64>,
+    /// Use adaptive 2-32 MiB sub-ranges for buffered (`responseType: "arraybuffer"`)
+    /// transports (e.g. Tampermonkey MV3) instead of fixed 32 MiB streaming ranges.
+    pub buffered: bool,
     /// Overwrites existing complete files and discards any partial download.
     pub force: bool,
 }
@@ -99,6 +104,7 @@ struct ParsedDownloadOptions {
     mode: DownloadMode,
     entry_names: Option<Vec<String>>,
     concurrency: usize,
+    buffered: bool,
     force: bool,
 }
 
@@ -145,6 +151,7 @@ impl ParsedDownloadOptions {
             mode,
             entry_names: opts.entry_names,
             concurrency,
+            buffered: opts.buffered,
             force: opts.force,
         })
     }
@@ -757,8 +764,12 @@ pub async fn fus_download(
                 let decrypted_size = session.size();
                 progress.overall_total.set(decrypted_size);
 
-                let parallel = ParallelDataSource::new(session, parsed.concurrency)
+                let mut parallel = ParallelDataSource::new(session, parsed.concurrency)
                     .with_observer(Arc::clone(&progress));
+                if parsed.buffered {
+                    parallel = parallel
+                        .with_task_blocks(BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS);
+                }
 
                 let ctx = TransferContext {
                     storage: &storage,
@@ -776,8 +787,12 @@ pub async fn fus_download(
             let progress = ProgressState::new_arc(0, 0, on_progress);
 
             let session = run_cancellable(&cancel, client.init_download(info)).await?;
-            let parallel = ParallelDataSource::new(session, parsed.concurrency)
+            let mut parallel = ParallelDataSource::new(session, parsed.concurrency)
                 .with_observer(Arc::clone(&progress));
+            if parsed.buffered {
+                parallel =
+                    parallel.with_task_blocks(BUFFERED_MIN_TASK_BLOCKS..=BUFFERED_MAX_TASK_BLOCKS);
+            }
             let archive = run_cancellable(&cancel, ZipArchive::open(parallel)).await?;
 
             let selected = select_entries_by_name(&archive, parsed.entry_names.as_deref())

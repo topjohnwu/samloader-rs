@@ -36,6 +36,7 @@ globalThis.window = {
 
 const {
   EXPECTED_BRIDGE_VERSION,
+  attachBridgePortHost,
   createFusHttpTransport,
   detectFusBridge,
   getMainThreadFusTransport,
@@ -270,9 +271,22 @@ describe("direct main-thread transport", () => {
   });
 });
 
-describe("worker MessagePort credit-based pull relay", () => {
+function openBuiltinStreamBridgePort() {
+  const channel = new MessageChannel();
+  const base = globalThis.window.__samloaderFusBridge;
+  const builtinBridge = Object.freeze({
+    version: base.version,
+    builtin: true,
+    responseTypeStream: base.responseTypeStream,
+    request: (details) => base.request(details),
+  });
+  const dispose = attachBridgePortHost(channel.port1, builtinBridge);
+  return { port: channel.port2, dispose };
+}
+
+describe("worker MessagePort credit-based pull relay (builtin stream mode)", () => {
   test("coalesces 24 MiB of 32 KiB chunks with byte-exact integrity and sync fast path", async () => {
-    const { port } = await openBridgePort();
+    const { port } = openBuiltinStreamBridgePort();
     const worker = createFusHttpTransport(port);
     try {
       const CHUNK_SIZE = 32 * 1024;
@@ -337,7 +351,7 @@ describe("worker MessagePort credit-based pull relay", () => {
   });
 
   test("enforces credit-based backpressure while consumer is paused", async () => {
-    const { port } = await openBridgePort();
+    const { port } = openBuiltinStreamBridgePort();
     const worker = createFusHttpTransport(port);
     try {
       let emittedMiB = 0;
@@ -385,7 +399,7 @@ describe("worker MessagePort credit-based pull relay", () => {
   });
 
   test("flushes slow small chunks via coalescing timer without losing bytes", async () => {
-    const { port } = await openBridgePort();
+    const { port } = openBuiltinStreamBridgePort();
     const worker = createFusHttpTransport(port);
     try {
       gmHandler = (details) => {
@@ -431,7 +445,7 @@ describe("worker MessagePort credit-based pull relay", () => {
   });
 
   test("propagates mid-stream abort and handles 401 non-stream onload + dispose", async () => {
-    const { port } = await openBridgePort();
+    const { port } = openBuiltinStreamBridgePort();
     const worker = createFusHttpTransport(port);
 
     let aborted = false;
@@ -506,7 +520,7 @@ describe("worker MessagePort credit-based pull relay", () => {
   });
 
   test("host dispose aborts active stream even without client close message", async () => {
-    const { port, dispose } = await openBridgePort();
+    const { port, dispose } = openBuiltinStreamBridgePort();
     const worker = createFusHttpTransport(port);
 
     let aborted = false;
@@ -547,6 +561,118 @@ describe("worker MessagePort credit-based pull relay", () => {
     assert.equal(cancelled, true);
     assert.equal(aborted, true);
     worker.dispose();
+  });
+});
+
+describe("Tampermonkey buffered arraybuffer transport", () => {
+  test("uses single buffered arraybuffer with fetch: true for bounded cloud ranges and streams unbounded ones", async () => {
+    const { port } = await openBridgePort();
+    const worker = createFusHttpTransport(port);
+    try {
+      // 1. Bounded large range uses buffered arraybuffer + fetch: true + redirect: manual
+      let seen = null;
+      const expectedLen = 2 * 1024 * 1024;
+      const payload = new Uint8Array(expectedLen);
+      payload[0] = 0xab;
+      payload[payload.length - 1] = 0xcd;
+      gmHandler = (details) => {
+        seen = details;
+        setTimeout(() => {
+          details.onload({
+            status: 206,
+            responseHeaders: "Content-Range: bytes 0-2097151/10000000",
+            response: payload.buffer,
+          });
+        }, 2);
+        return { abort() {} };
+      };
+
+      const h1 = worker(
+        "GET",
+        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=buf",
+        [["Range", `bytes=0-${expectedLen - 1}`]],
+        null
+      );
+      const resp1 = await h1.response;
+      assert.equal(seen.redirect, "manual");
+      assert.equal(seen.fetch, true);
+      assert.equal(seen.responseType, "arraybuffer");
+      assert.equal(resp1.status, 206);
+      assert.equal(resp1.next, undefined);
+      const out = new Uint8Array(resp1.body);
+      assert.equal(out.byteLength, expectedLen);
+      assert.equal(payload.byteLength, 0); // zero-copy transferred across MessagePort
+      assert.equal(out[0], 0xab);
+      assert.equal(out[out.length - 1], 0xcd);
+
+      // 2. Unbounded cloud GET falls back to responseType: "stream"
+      let seenUnbounded = null;
+      gmHandler = (details) => {
+        seenUnbounded = details;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([9, 8, 7]));
+            controller.close();
+          },
+        });
+        setTimeout(() => {
+          details.onloadstart({ status: 200, readyState: 2, responseHeaders: "", response: stream });
+        }, 2);
+        return { abort() {} };
+      };
+      const h2 = worker(
+        "GET",
+        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=unbounded",
+        [],
+        null
+      );
+      const resp2 = await h2.response;
+      assert.equal(seenUnbounded.responseType, "stream");
+      assert.equal(seenUnbounded.fetch, true);
+      const received = [];
+      while (true) {
+        const raw = resp2.next();
+        const chunk = raw instanceof Promise ? await raw : raw;
+        if (chunk === null) break;
+        received.push(...chunk);
+      }
+      assert.deepEqual(received, [9, 8, 7]);
+
+      // 3. Oversized bounded range (> 32 MiB) also falls back to responseType: "stream"
+      let seenOversized = null;
+      gmHandler = (details) => {
+        seenOversized = details;
+        const stream = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([4, 5]));
+            controller.close();
+          },
+        });
+        setTimeout(() => {
+          details.onloadstart({ status: 206, readyState: 2, responseHeaders: "", response: stream });
+        }, 2);
+        return { abort() {} };
+      };
+      const h3 = worker(
+        "GET",
+        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=big",
+        [["Range", `bytes=0-${64 * 1024 * 1024 - 1}`]],
+        null
+      );
+      const resp3 = await h3.response;
+      assert.equal(seenOversized.responseType, "stream");
+      assert.equal(seenOversized.fetch, true);
+      const received3 = [];
+      while (true) {
+        const raw = resp3.next();
+        const chunk = raw instanceof Promise ? await raw : raw;
+        if (chunk === null) break;
+        received3.push(...chunk);
+      }
+      assert.deepEqual(received3, [4, 5]);
+    } finally {
+      worker.dispose();
+    }
   });
 });
 

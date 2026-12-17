@@ -248,13 +248,30 @@ impl HttpClient for JsHttpClient {
         let mut abort = AbortOnDrop(handle.abort().dyn_into::<js_sys::Function>().ok());
         let promise = js_sys::Promise::resolve(&handle.response());
 
-        let resp_val = match select(JsFuture::from(promise), Delay::new(CONNECT_TIMEOUT)).await {
+        // Buffered `responseType: "arraybuffer"` range fetches resolve `handle.response`
+        // only on `onload` (after the full 2-32 MiB body arrives), so allow `READ_IDLE_TIMEOUT`
+        // for `Range` GETs while keeping `CONNECT_TIMEOUT` for fast-fail XML/RPC calls.
+        let is_range_get = matches!(request.method, HttpMethod::Get)
+            && request
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("range"));
+        let response_timeout = if is_range_get {
+            READ_IDLE_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+
+        let resp_val = match select(JsFuture::from(promise), Delay::new(response_timeout)).await {
             Either::Left((Ok(val), _)) => val,
             Either::Left((Err(err), _)) => return Err(js_backend_err(err)),
             Either::Right(((), _)) => {
                 return Err(HttpError::backend(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "FUS HTTP request connect timed out after 15s",
+                    format!(
+                        "FUS HTTP request timed out after {}s",
+                        response_timeout.as_secs()
+                    ),
                 )));
             }
         };

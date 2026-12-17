@@ -40,6 +40,7 @@ const BRIDGE_GLOBAL = "__samloaderFusBridge";
 const BRIDGE_READY_EVENT = "samloader-fus-bridge-ready";
 export const EXPECTED_BRIDGE_VERSION = "1.0.0";
 const STREAM_MIN_RANGE_BYTES = 256 * 1024;
+const MAX_BUFFERED_RANGE_BYTES = 32 * 1024 * 1024;
 const STREAM_COALESCE_BYTES = 512 * 1024;
 const STREAM_COALESCE_MS = 15;
 const STREAM_CREDIT_WINDOW = 4 * 1024 * 1024;
@@ -185,15 +186,27 @@ function isCloudBinaryUrl(url) {
   return typeof url === "string" && url.startsWith("http://cloud-neofussvr.samsungmobile.com/");
 }
 
-function isLargeDownloadRequest(method, url, reqHeaders) {
-  if (method !== "GET" || !isCloudBinaryUrl(url)) return false;
+function parseBoundedRangeLength(reqHeaders) {
   for (const [key, value] of Object.entries(reqHeaders)) {
     if (key.toLowerCase() === "range") {
       const m = /^bytes=(\d+)-(\d+)$/i.exec(String(value).trim());
-      if (m && Number(m[2]) - Number(m[1]) + 1 <= STREAM_MIN_RANGE_BYTES) {
-        return false;
+      if (m) {
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && end >= start) {
+          return end - start + 1;
+        }
       }
+      return null;
     }
+  }
+  return null;
+}
+
+function isLargeDownloadRequest(method, url, rangeLength) {
+  if (method !== "GET" || !isCloudBinaryUrl(url)) return false;
+  if (rangeLength !== null && rangeLength <= STREAM_MIN_RANGE_BYTES) {
+    return false;
   }
   return true;
 }
@@ -264,11 +277,21 @@ function createDirectFusHttpTransport(bridge) {
   ensureUnloadListeners();
   const responseTypeStream =
     typeof bridge.responseTypeStream === "string" ? bridge.responseTypeStream : "stream";
+  const isBuiltinBridge = bridge?.builtin === true;
 
   return function directFusHttpTransport(method = "GET", url, headers = [], body = null) {
     const upperMethod = String(method).toUpperCase();
     const { reqHeaders, data } = buildGmRequest(headers, upperMethod, body);
-    const useStream = isLargeDownloadRequest(upperMethod, url, reqHeaders);
+    const rangeLength = parseBoundedRangeLength(reqHeaders);
+    const isLarge = isLargeDownloadRequest(upperMethod, url, rangeLength);
+    // Android's built-in bridge streams natively with zero extension IPC overhead.
+    // On Tampermonkey MV3, `responseType: "stream"` relays every ~48 KiB chunk over
+    // `chrome.runtime.Port` and pegs CPU, so bounded range requests up to 32 MiB
+    // (sized adaptively to 2-32 MiB by `ParallelDataSource`) use buffered
+    // `responseType: "arraybuffer"` with `fetch: true`; oversized or unbounded
+    // requests fall back to streaming as a safety guard.
+    const useStream =
+      isLarge && (isBuiltinBridge || rangeLength === null || rangeLength > MAX_BUFFERED_RANGE_BYTES);
 
     let settled = false;
     let aborted = false;
@@ -398,6 +421,9 @@ function createDirectFusHttpTransport(bridge) {
       };
     } else {
       details.responseType = "arraybuffer";
+      if (isLarge) {
+        details.fetch = true;
+      }
       details.onload = handleBufferedLoad;
     }
 

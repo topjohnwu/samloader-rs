@@ -80,6 +80,10 @@ impl Clock {
     pub(crate) fn elapsed_at_least(&self, threshold: Duration) -> bool {
         self.0.elapsed() >= threshold
     }
+
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        self.0.elapsed().as_secs_f64()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -96,6 +100,15 @@ impl Clock {
         let now = js_sys::Date::now();
         let threshold_ms = threshold.as_secs_f64() * 1000.0;
         now < self.0 || (now - self.0) >= threshold_ms
+    }
+
+    pub(crate) fn elapsed_secs(&self) -> f64 {
+        let now = js_sys::Date::now();
+        if now > self.0 {
+            (now - self.0) / 1000.0
+        } else {
+            0.0
+        }
     }
 }
 

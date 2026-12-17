@@ -16,13 +16,13 @@
 
 #![cfg_attr(target_arch = "wasm32", allow(clippy::arc_with_non_send_sync))]
 
-use crate::compat::{MaybeSend, MaybeSync, WorkerSet, sleep};
+use crate::compat::{Clock, MaybeSend, MaybeSync, WorkerSet, sleep};
 use crate::data::{DataSource, resolve_range_bounds};
 use futures::future::poll_fn;
 use futures::io::{AsyncRead, AsyncReadExt};
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
-use std::ops::RangeBounds;
+use std::ops::{RangeBounds, RangeInclusive};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,6 +35,7 @@ const BLOCK_SIZE: usize = 2 * 1024 * 1024;
 const BLOCK_SIZE: usize = 64 * 1024;
 
 const TARGET_TASK_BLOCKS: u64 = 16; // 16 x 2 MiB = 32 MiB per sub-range fetch
+const ADAPTIVE_TARGET_SECS: f64 = 2.5; // target per-request duration when adaptive sizing is enabled
 
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_WINDOW_BLOCKS: u64 = 512; // 1 GiB max sliding window on native
@@ -137,6 +138,8 @@ impl<O: TransferObserver + ?Sized> TransferObserver for Arc<O> {
 pub struct ParallelDataSource<S: DataSource> {
     inner: Arc<S>,
     concurrency: usize,
+    min_task_blocks: u64,
+    max_task_blocks: u64,
     observer: Arc<dyn TransferObserver>,
 }
 
@@ -145,6 +148,8 @@ impl<S: DataSource> Clone for ParallelDataSource<S> {
         Self {
             inner: Arc::clone(&self.inner),
             concurrency: self.concurrency,
+            min_task_blocks: self.min_task_blocks,
+            max_task_blocks: self.max_task_blocks,
             observer: Arc::clone(&self.observer),
         }
     }
@@ -160,8 +165,25 @@ impl<S: DataSource> ParallelDataSource<S> {
         Self {
             inner: Arc::new(source),
             concurrency: concurrency.max(1),
+            min_task_blocks: TARGET_TASK_BLOCKS,
+            max_task_blocks: TARGET_TASK_BLOCKS,
             observer: Arc::new(()),
         }
+    }
+
+    /// Configures per-request sub-range size bounds in internal 2 MiB blocks
+    /// (clamped to `1..=MAX_WINDOW_BLOCKS`, i.e. up to 128 on `wasm32` / 512 on native).
+    ///
+    /// When `start < end`, workers start at `start` blocks and dynamically scale
+    /// up toward `end` blocks based on measured per-connection throughput
+    /// (targeting ~2.5s per request), resetting back to `start` after transient
+    /// errors or stalls. Passing equal bounds selects a fixed sub-range size.
+    pub fn with_task_blocks(mut self, range: RangeInclusive<u64>) -> Self {
+        let min_blocks = (*range.start()).clamp(1, MAX_WINDOW_BLOCKS);
+        let max_blocks = (*range.end()).clamp(min_blocks, MAX_WINDOW_BLOCKS);
+        self.min_task_blocks = min_blocks;
+        self.max_task_blocks = max_blocks;
+        self
     }
 
     /// Configures this source to report progress and warnings to `observer`.
@@ -190,14 +212,14 @@ impl<S: DataSource + 'static> ParallelDataSource<S> {
             .concurrency
             .min(total_blks.min(usize::MAX as u64) as usize);
 
-        // 1.5x wave window (`1.5 * n_workers * TARGET_TASK_BLOCKS`) provides 0.5x
+        // 1.5x wave window (`1.5 * n_workers * max_task_blocks`) provides 0.5x
         // wave slack so normal per-connection jitter never stalls or triggers premature
         // socket-closing steals, keeping -j 8 at 384 MiB (192 MiB at WASM K=4).
         let window_blocks = ((n_workers as u64)
-            .saturating_mul(TARGET_TASK_BLOCKS)
+            .saturating_mul(self.max_task_blocks)
             .saturating_mul(3)
             / 2)
-        .clamp(24, MAX_WINDOW_BLOCKS);
+        .clamp(32, MAX_WINDOW_BLOCKS);
         let max_pooled_bufs = usize::try_from(window_blocks)
             .unwrap_or(usize::MAX)
             .saturating_add(1);
@@ -208,10 +230,16 @@ impl<S: DataSource + 'static> ParallelDataSource<S> {
             observer: Arc::clone(&self.observer),
             window_blocks,
             max_pooled_bufs,
+            adaptive_task_sizing: self.min_task_blocks < self.max_task_blocks,
             delivered_blk: AtomicU64::new(0),
             rewind_debt: AtomicU64::new(0),
             state: Mutex::new(State {
-                scheduler: Scheduler::new(total_blks, n_workers),
+                scheduler: Scheduler::new(
+                    total_blks,
+                    n_workers,
+                    self.min_task_blocks,
+                    self.max_task_blocks,
+                ),
                 reorder: ReorderQueue::new(),
                 live: n_workers,
                 worker_wakers: vec![None; n_workers],
@@ -460,6 +488,10 @@ struct ReadyBlock {
 
 struct Scheduler {
     total_blks: u64,
+    min_task_blocks: u64,
+    max_task_blocks: u64,
+    curr_task_blocks: u64,
+    ewma_bps: f64,
     next_dispatch_blk: u64,
     hedged_blk: Option<u64>,
     retry_queue: VecDeque<TaskRange>,
@@ -468,14 +500,41 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    fn new(total_blks: u64, n_workers: usize) -> Self {
+    fn new(total_blks: u64, n_workers: usize, min_task_blocks: u64, max_task_blocks: u64) -> Self {
+        let min_blocks = min_task_blocks.clamp(1, MAX_WINDOW_BLOCKS);
+        let max_blocks = max_task_blocks.clamp(min_blocks, MAX_WINDOW_BLOCKS);
         Self {
             total_blks,
+            min_task_blocks: min_blocks,
+            max_task_blocks: max_blocks,
+            curr_task_blocks: min_blocks,
+            ewma_bps: 0.0,
             next_dispatch_blk: 0,
             hedged_blk: None,
             retry_queue: VecDeque::new(),
             active_slots: vec![None; n_workers],
             in_flight_tasks: 0,
+        }
+    }
+
+    fn record_task_rate(&mut self, bytes: u64, elapsed_secs: f64) {
+        if self.min_task_blocks >= self.max_task_blocks || bytes == 0 {
+            return;
+        }
+        let bps = bytes as f64 / elapsed_secs.max(0.001);
+        self.ewma_bps = if self.ewma_bps > 0.0 {
+            self.ewma_bps * 0.5 + bps * 0.5
+        } else {
+            bps
+        };
+        let desired = ((self.ewma_bps * ADAPTIVE_TARGET_SECS) / BLOCK_SIZE as f64).floor() as u64;
+        self.curr_task_blocks = desired.clamp(self.min_task_blocks, self.max_task_blocks);
+    }
+
+    fn reset_task_blocks(&mut self) {
+        if self.min_task_blocks < self.max_task_blocks {
+            self.ewma_bps = 0.0;
+            self.curr_task_blocks = self.min_task_blocks;
         }
     }
 
@@ -540,7 +599,8 @@ impl Scheduler {
             let active_concurrency = live.max(1) as u64;
             let step = rem_blks
                 .div_ceil(active_concurrency)
-                .clamp(1, TARGET_TASK_BLOCKS);
+                .clamp(1, self.curr_task_blocks)
+                .min(window_blocks);
             let in_window = self.next_dispatch_blk - consumed_blk;
             let avail_in_window = window_blocks.saturating_sub(in_window);
 
@@ -692,6 +752,7 @@ struct SharedCore {
     observer: Arc<dyn TransferObserver>,
     window_blocks: u64,
     max_pooled_bufs: usize,
+    adaptive_task_sizing: bool,
     delivered_blk: AtomicU64,
     rewind_debt: AtomicU64,
     state: Mutex<State>,
@@ -1074,6 +1135,8 @@ async fn run_worker<S: DataSource + 'static>(
 
             let fetch_pos = core.block_start(curr_blk) + partial_len as u64;
             let resume_from = fetch_pos;
+            let fetch_started = Clock::now();
+            let mut fetched_bytes: u64 = 0;
 
             let outcome = match source.fetch_range(fetch_pos..task_byte_end).await {
                 Ok(mut reader) => loop {
@@ -1092,6 +1155,7 @@ async fn run_worker<S: DataSource + 'static>(
                         }
                         Ok(n) => {
                             partial_len += n;
+                            fetched_bytes += n as u64;
                             guard.uncommitted_bytes += n as u64;
                             core.record_bytes(n as u64);
 
@@ -1135,6 +1199,13 @@ async fn run_worker<S: DataSource + 'static>(
 
             let stall_err = match outcome {
                 RunOutcome::SlotFinished => {
+                    if core.adaptive_task_sizing && fetched_bytes > 0 {
+                        core.state
+                            .lock()
+                            .unwrap()
+                            .scheduler
+                            .record_task_rate(fetched_bytes, fetch_started.elapsed_secs());
+                    }
                     dead_stalls = 0;
                     break;
                 }
@@ -1154,6 +1225,10 @@ async fn run_worker<S: DataSource + 'static>(
             if !is_retryable_error(&stall_err) {
                 guard.fail_fatal(stall_err, &mut buf);
                 return;
+            }
+
+            if core.adaptive_task_sizing {
+                core.state.lock().unwrap().scheduler.reset_task_blocks();
             }
 
             let curr_pos = core.block_start(curr_blk) + partial_len as u64;
@@ -1653,7 +1728,7 @@ mod tests {
         });
 
         // 2. Scheduler retry_queue always pops the lowest start_blk first
-        let mut sched = Scheduler::new(48, 2);
+        let mut sched = Scheduler::new(48, 2, TARGET_TASK_BLOCKS, TARGET_TASK_BLOCKS);
         sched.push_retry(TaskRange {
             start_blk: 24,
             end_blk: 36,
@@ -1768,5 +1843,87 @@ mod tests {
             assert_eq!(wire, (2 * BLOCK_SIZE + BLOCK_SIZE / 4) as u64);
             assert_eq!(net - debt, payload.len() as u64);
         });
+    }
+
+    #[test]
+    fn test_with_task_blocks_adaptive_and_fixed() {
+        let payload: Vec<u8> = (0..(12 * BLOCK_SIZE))
+            .map(|i| ((i * 23) % 251) as u8)
+            .collect();
+
+        // 1. Adaptive 1..=4 starts at 1 block and scales up to 4 blocks on a fast source
+        let adaptive_src = ChaosSource::exact(payload.clone(), ChaosMode::Clean);
+        let adaptive_reqs = Arc::clone(&adaptive_src.requests);
+        let adaptive = ParallelDataSource::new(adaptive_src, 1).with_task_blocks(1..=4);
+
+        block_on_tokio(async {
+            let mut reader = adaptive.start_reader(..);
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, payload);
+
+            let sizes: Vec<u64> = adaptive_reqs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let r = r.as_ref().unwrap();
+                    (r.end - r.start) / BLOCK_SIZE as u64
+                })
+                .collect();
+            assert_eq!(
+                sizes[0], 1,
+                "first adaptive task should start at min_blocks"
+            );
+            assert!(
+                sizes.contains(&4),
+                "fast source should scale up to max_blocks=4; got {sizes:?}"
+            );
+            assert!(sizes.iter().all(|&b| (1..=4).contains(&b)));
+        });
+
+        // 2. Fixed 2..=2 emits exact 2-block tasks
+        let fixed_src = ChaosSource::exact(payload.clone(), ChaosMode::Clean);
+        let fixed_reqs = Arc::clone(&fixed_src.requests);
+        let fixed = ParallelDataSource::new(fixed_src, 1).with_task_blocks(2..=2);
+
+        block_on_tokio(async {
+            let mut reader = fixed.start_reader(..);
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, payload);
+
+            let sizes: Vec<u64> = fixed_reqs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    let r = r.as_ref().unwrap();
+                    (r.end - r.start) / BLOCK_SIZE as u64
+                })
+                .collect();
+            assert_eq!(sizes, vec![2; 6]);
+        });
+
+        // 3. Bounds exceeding MAX_WINDOW_BLOCKS are clamped and never deadlock
+        let clamped_src = ChaosSource::exact(payload.clone(), ChaosMode::Clean);
+        let clamped = ParallelDataSource::new(clamped_src, 1)
+            .with_task_blocks((MAX_WINDOW_BLOCKS + 10)..=(MAX_WINDOW_BLOCKS + 50));
+        block_on_tokio(async {
+            let mut reader = clamped.start_reader(..);
+            let mut out = Vec::new();
+            reader.read_to_end(&mut out).await.unwrap();
+            assert_eq!(out, payload);
+        });
+
+        // 4. Scheduler rate adaptation and reset behavior
+        let mut sched = Scheduler::new(64, 4, 1, 4);
+        assert_eq!(sched.curr_task_blocks, 1);
+        sched.record_task_rate(BLOCK_SIZE as u64, 0.25); // 4x BLOCK_SIZE/sec -> 4 blocks
+        assert_eq!(sched.curr_task_blocks, 4);
+        sched.reset_task_blocks();
+        assert_eq!(sched.curr_task_blocks, 1);
+        sched.record_task_rate(BLOCK_SIZE as u64, 4.0); // 0.25x BLOCK_SIZE/sec -> stays at 1
+        assert_eq!(sched.curr_task_blocks, 1);
     }
 }

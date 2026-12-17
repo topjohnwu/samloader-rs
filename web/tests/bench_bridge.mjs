@@ -31,7 +31,7 @@ globalThis.window = {
   dispatchEvent: eventTarget.dispatchEvent.bind(eventTarget),
 };
 
-const { createFusHttpTransport, openBridgePort } = await import("../site/app/fus_bridge.js");
+const { attachBridgePortHost, createFusHttpTransport } = await import("../site/app/fus_bridge.js");
 
 let gmHandler = null;
 vm.runInNewContext(fs.readFileSync(USER_SCRIPT_PATH, "utf8"), {
@@ -54,8 +54,18 @@ async function benchStream({ totalMiB, chunkKiB }) {
   const totalBytes = totalMiB * 1024 * 1024;
   const chunkBytes = chunkKiB * 1024;
   const totalChunks = totalBytes / chunkBytes;
-  const { port } = await openBridgePort();
-  const worker = createFusHttpTransport(port);
+  const channel = new MessageChannel();
+  const base = globalThis.window.__samloaderFusBridge;
+  const disposeHost = attachBridgePortHost(
+    channel.port1,
+    Object.freeze({
+      version: base.version,
+      builtin: true,
+      responseTypeStream: base.responseTypeStream,
+      request: (details) => base.request(details),
+    })
+  );
+  const worker = createFusHttpTransport(channel.port2);
 
   try {
     let emitted = 0;
@@ -111,6 +121,7 @@ async function benchStream({ totalMiB, chunkKiB }) {
     );
   } finally {
     worker.dispose();
+    disposeHost();
   }
 }
 
