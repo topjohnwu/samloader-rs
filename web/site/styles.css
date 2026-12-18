@@ -202,9 +202,8 @@ textarea {
   padding: 12px 24px;
   min-height: 64px;
   display: flex;
-  justify-content: space-between;
   align-items: center;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -261,6 +260,7 @@ textarea {
 }
 
 .header-controls {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -408,6 +408,36 @@ textarea {
 .segmented-option:has(input:focus-visible) {
   outline: 2px solid var(--md-sys-color-primary);
   outline-offset: -2px;
+}
+
+.header-icon-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid var(--md-sys-color-outline-variant);
+  border-radius: var(--md-shape-full);
+  color: var(--md-sys-color-on-surface-variant);
+  text-decoration: none;
+  flex-shrink: 0;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.header-icon-link svg {
+  width: 19px;
+  height: 19px;
+}
+
+.header-icon-link:hover {
+  background-color: var(--md-sys-color-surface-container);
+  border-color: var(--md-sys-color-outline);
+  color: var(--md-sys-color-on-surface);
+}
+
+.header-icon-link:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
 }
 
 /* Main Container */
@@ -2499,6 +2529,37 @@ textarea {
 }
 
 /* Mobile Responsive Layout */
+@media (max-width: 820px) {
+  .header-brand {
+    flex: 1 1 auto;
+    min-width: 0;
+    order: 1;
+  }
+
+  .header-icon-link {
+    order: 2;
+    margin-left: auto;
+  }
+
+  .header-controls {
+    order: 3;
+    margin-left: 0;
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .backend-selector-group {
+    flex: 1 1 120px;
+    min-width: 0;
+  }
+
+  .backend-selector-group .select-input {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
 @media (max-width: 680px) {
   .app-header {
     position: static;
@@ -2510,18 +2571,12 @@ textarea {
     gap: 10px;
   }
 
-  .header-brand,
-  .brand-text,
-  .backend-selector-group {
-    min-width: 0;
-  }
-
   .brand-text {
+    min-width: 0;
     flex-wrap: wrap;
     gap: 4px 8px;
   }
 
-  .header-controls,
   .device-actions-group,
   .slots-header-actions,
   .server-lookup-actions,
@@ -2533,22 +2588,12 @@ textarea {
     width: 100%;
   }
 
-  .header-controls,
   .slots-header-actions,
   .archive-concurrency-group,
   .when-done-group,
   .log-actions {
     justify-content: space-between;
     gap: 8px;
-  }
-
-  .backend-selector-group {
-    flex: 1 1 120px;
-  }
-
-  .backend-selector-group .select-input {
-    width: 100%;
-    min-width: 0;
   }
 
   .app-container {
@@ -2749,8 +2794,18 @@ textarea {
   }
 
   .status-chip,
-  .segmented-group {
+  .segmented-group,
+  .header-icon-link {
     height: 32px;
+  }
+
+  .header-icon-link {
+    width: 32px;
+  }
+
+  .header-icon-link svg {
+    width: 17px;
+    height: 17px;
   }
 
   .status-chip {
