@@ -439,6 +439,11 @@ impl DownloadStorage {
                             .to_string(),
                     );
                 }
+                if !has_method(part_dir.data_handle.as_ref(), "move") {
+                    return Err(
+                        "Browser OPFS does not support FileSystemFileHandle.move()".to_string()
+                    );
+                }
                 let sync_handle: FileSystemSyncAccessHandle =
                     JsFuture::from(part_dir.data_handle.create_sync_access_handle())
                         .await

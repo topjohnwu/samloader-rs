@@ -9,10 +9,11 @@ Browser-based Samsung firmware downloader and Odin flasher powered by [`samloade
 | Environment | Local Flashing | Samsung Server (Download & Flash) |
 | --- | --- | --- |
 | Desktop Chromium (Chrome, Edge, Brave, Opera) | WebUSB / Web Serial | Supported (via Tampermonkey) |
-| Extension-capable Android Chromium (e.g. Edge) | WebUSB / Web Serial | Supported (via Tampermonkey) |
+| Desktop Firefox 151+ | Web Serial | Supported (via Tampermonkey + OPFS) |
+| Extension-capable Android Browsers (Edge, Firefox) | WebUSB / Web Serial (Edge) | Supported (via Tampermonkey; download-only on Firefox) |
 | [Android App](https://topjohnwu.github.io/samloader-rs/samloader.apk) (`android/`) | Native (`UsbManager`) | Built-in (no Tampermonkey needed) |
-| Android Chrome / Desktop Firefox 151+ | WebUSB / Web Serial (Android) · Web Serial (Firefox) | Not supported |
-| Safari / iOS / Mobile Firefox | Not supported | Not supported |
+| Android Chrome | WebUSB / Web Serial | Not supported |
+| Safari / iOS | Not supported | Not supported |
 
 ## FUS Bridge Userscript
 

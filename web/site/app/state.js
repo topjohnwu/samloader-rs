@@ -93,7 +93,7 @@ export const state = {
   serverOutputMode: "entries",
   serverConcurrency: null, // Raw user preference (null = use transport default)
   opfsCache: null,
-  lastDownloadedDir: null,
+  lastDownloaded: null,
 };
 
 export function getSelectedEntriesInfo(archiveRows = state.archiveRows) {

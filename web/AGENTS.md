@@ -12,7 +12,7 @@
   ```bash
   cargo clippy -p samloader-web --target wasm32-unknown-unknown -- -D warnings
   ```
-- Keep `web/site/samloader-fus-bridge.user.js` targeting **Tampermonkey** (`@sandbox JavaScript`, `GM.xmlHttpRequest`, `unsafeWindow`).
+- Keep `web/site/samloader-fus-bridge.user.js` targeting **Tampermonkey** (`@sandbox raw`, `GM.xmlHttpRequest`, `unsafeWindow`).
 
 ## JavaScript Syntax, Unit Tests & Benchmarks
 

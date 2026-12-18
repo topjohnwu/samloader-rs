@@ -33,9 +33,11 @@ export function formatDuration(totalSeconds) {
 
 /**
  * Tracks a sliding-window transfer rate over two monotonic counters (`wireBytes`, `outBytes`).
+ * Defaults to a 6 s window so ~2.5 s buffered range requests and occasional CDN tail spikes
+ * do not cause sharp transient speed dips in the UI.
  */
 export function createTransferSpeedTracker({
-  windowMs = 3000,
+  windowMs = 6000,
   sampleIntervalMs = 250,
 } = {}) {
   let samples = [];

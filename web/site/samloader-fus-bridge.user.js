@@ -1,13 +1,13 @@
 // ==UserScript==
 // @name         samloader-rs FUS Bridge
 // @namespace    https://github.com/topjohnwu/samloader-rs
-// @version      1.0.0
+// @version      1.0.1
 // @description  Bridges Samsung FUS requests for the samloader-rs web app (Tampermonkey)
 // @author       topjohnwu
 // @updateURL    https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
 // @downloadURL  https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
 // @match        *://*/*
-// @sandbox      JavaScript
+// @sandbox      raw
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
 // @connect      neofussvr.sslcs.cdngc.net
@@ -50,8 +50,6 @@
     return;
   }
 
-  const gmRequest = GM.xmlHttpRequest.bind(GM);
-
   function validateAllowedUrl(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl) {
       throw new Error("Missing request URL");
@@ -85,7 +83,7 @@
   }
 
   const bridge = Object.freeze({
-    version: "1.0.0",
+    version: "1.0.1",
     responseTypeStream:
       typeof GM.xmlHttpRequest.RESPONSE_TYPE_STREAM === "string"
         ? GM.xmlHttpRequest.RESPONSE_TYPE_STREAM
@@ -102,7 +100,7 @@
       const req = { ...details, method, url };
       delete req.user;
       delete req.password;
-      const handle = gmRequest(req);
+      const handle = GM.xmlHttpRequest(req);
       // GM.xmlHttpRequest returns a Promise that rejects on abort/error in addition
       // to firing onabort/onerror callbacks; swallow it to avoid unhandledrejection noise.
       if (handle && typeof handle.catch === "function") {

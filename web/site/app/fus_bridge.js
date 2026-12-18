@@ -38,7 +38,7 @@ export function toTransferableBuffer(data) {
 
 const BRIDGE_GLOBAL = "__samloaderFusBridge";
 const BRIDGE_READY_EVENT = "samloader-fus-bridge-ready";
-export const EXPECTED_BRIDGE_VERSION = "1.0.0";
+export const EXPECTED_BRIDGE_VERSION = "1.0.1";
 const STREAM_MIN_RANGE_BYTES = 256 * 1024;
 const MAX_BUFFERED_RANGE_BYTES = 32 * 1024 * 1024;
 const STREAM_COALESCE_BYTES = 512 * 1024;
@@ -108,12 +108,13 @@ export function isBridgeOutdated(installedVersion, expectedVersion = EXPECTED_BR
 
 function readBridgeStatus(bridge) {
   const version = typeof bridge?.version === "string" ? bridge.version : null;
+  const builtin = bridge?.builtin === true;
   const status = {
     connected: true,
     version,
-    outdated: isBridgeOutdated(version),
+    outdated: builtin ? false : isBridgeOutdated(version),
   };
-  if (bridge?.builtin === true) {
+  if (builtin) {
     status.builtin = true;
   }
   return status;

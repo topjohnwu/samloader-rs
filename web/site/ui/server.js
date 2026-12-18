@@ -42,6 +42,7 @@ import {
   handleDownloadAndFlash,
   handleDownloadOnly,
   handleLoadIntoLocalFlash,
+  handleSaveOpfsCache,
   setupDownloadUi,
 } from "./download.js";
 import { formatBytes } from "./util.js";
@@ -156,7 +157,7 @@ function getBridgeBannerSpec() {
     title: "Downloads Not Supported in This Browser",
     desc:
       extensionSupport === "unlikely"
-        ? "Downloading firmware directly from Samsung requires either the samloader Android app or a browser that supports the Tampermonkey extension (desktop Chrome, Edge, Brave, Opera, or Microsoft Edge on Android)."
+        ? "Downloading firmware directly from Samsung requires either the samloader Android app or a browser that supports the Tampermonkey extension (desktop Chrome, Edge, Brave, Opera, Firefox, or Microsoft Edge / Firefox on Android)."
         : "Downloading firmware directly from Samsung requires either the samloader Android app or the Tampermonkey browser extension. If your browser doesn't support extensions, install the Android app or open this page in a supported browser.",
     showTampermonkey: true,
     tampermonkeyHtml,
@@ -799,6 +800,7 @@ export function setupServerPanel() {
   reloadBridgeBtn?.addEventListener("click", () => {
     window.location.reload();
   });
+  document.getElementById("btn-save-opfs-cache")?.addEventListener("click", handleSaveOpfsCache);
   document.getElementById("btn-clear-opfs-cache")?.addEventListener("click", handleClearOpfsCache);
 
   // Lookup form inputs

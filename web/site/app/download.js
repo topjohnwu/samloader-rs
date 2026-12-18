@@ -67,6 +67,9 @@ export async function clearOpfsStagingCache() {
   await runExclusive(async () => {
     try {
       await clearOpfsCache();
+      if (state.lastDownloaded?.kind === "opfs") {
+        state.lastDownloaded = null;
+      }
       appendLog("Cleared OPFS firmware download cache.");
       await refreshOpfsCacheInfo();
     } catch (err) {
@@ -222,14 +225,28 @@ export async function runDownloadWorker({
 }
 
 export async function loadLastDownloadIntoLocalSlots() {
-  if (state.isBusy || !state.lastDownloadedDir) return null;
-  const { dirHandle, files } = state.lastDownloadedDir;
+  if (state.isBusy || !state.lastDownloaded) return null;
+  const { kind, dirHandle, buildKey, files } = state.lastDownloaded;
 
-  const slotMapping = await mapEntriesToOdinSlots(files, {
-    resolveFile: async (entry) => {
+  let sourceName;
+  let resolveFile;
+  if (kind === "directory" && dirHandle) {
+    sourceName = dirHandle.name;
+    resolveFile = async (entry) => {
       const handle = await dirHandle.getFileHandle(entry.name);
       return await handle.getFile();
-    },
+    };
+  } else if (kind === "opfs" && buildKey) {
+    sourceName = "browser cache";
+    const opfsFiles = await getOpfsBuildFiles(buildKey);
+    const byName = new Map(opfsFiles.map((f) => [f.name, f.file]));
+    resolveFile = (entry) => byName.get(entry.name) ?? null;
+  } else {
+    return null;
+  }
+
+  const slotMapping = await mapEntriesToOdinSlots(files, {
+    resolveFile,
     onSkipCsc: (entry) => {
       appendLog(
         `Skipped loading ${entry.name} into CSC slot (preferring HOME_CSC to preserve data).`
@@ -239,17 +256,88 @@ export async function loadLastDownloadIntoLocalSlots() {
 
   const loadedCount = Object.keys(slotMapping).length;
   if (loadedCount === 0) {
-    return { loadedCount: 0, dirName: dirHandle.name };
+    return { loadedCount: 0, dirName: sourceName };
   }
 
   loadFilesIntoSlots(slotMapping);
   appendLog(
-    `Loaded ${loadedCount} package(s) from "${dirHandle.name}" into Local Files.`
+    `Loaded ${loadedCount} package(s) from "${sourceName}" into Local Files.`
   );
-  return { loadedCount, dirName: dirHandle.name };
+  return { loadedCount, dirName: sourceName };
 }
 
 // --- Shared Download Lifecycle Helpers ---
+const OPFS_QUOTA_HEADROOM_BYTES = 64 * 1024 * 1024;
+
+async function safeStorageCall(storage, method, fallback = null) {
+  if (typeof storage?.[method] !== "function") return fallback;
+  try {
+    return await storage[method]();
+  } catch {
+    return fallback;
+  }
+}
+
+function computeReusableOpfsBytes(cache, buildKey, entryNames) {
+  if (!cache || !(cache.totalBytes > 0)) return 0;
+  // Different buildKey: prepareOpfsBuild() clears the entire files/ directory upfront.
+  if (!buildKey || !cache.buildKey || cache.buildKey !== buildKey) {
+    return cache.totalBytes;
+  }
+  // Same buildKey: existing files stay on disk, so only overlapping entries are reused
+  // in-place (full ZIP mode has no entryNames and reuses the single archive).
+  if (Array.isArray(entryNames)) {
+    if (!Array.isArray(cache.files) || cache.files.length === 0) return 0;
+    const wanted = new Set(entryNames);
+    return cache.files.reduce(
+      (sum, f) => (wanted.has(f.name) && f.size > 0 ? sum + f.size : sum),
+      0
+    );
+  }
+  return cache.totalBytes;
+}
+
+export async function ensureOpfsStorageQuota(
+  requiredBytes,
+  { buildKey = null, entryNames = null, env = globalThis } = {}
+) {
+  const storage = env?.navigator?.storage;
+  if (!(requiredBytes > 0) || typeof storage?.estimate !== "function") {
+    return;
+  }
+
+  const reusableBytes = computeReusableOpfsBytes(state.opfsCache, buildKey, entryNames);
+  const availableOf = (est) => {
+    if (!Number.isFinite(est?.quota)) return Infinity;
+    const usage = Number.isFinite(est.usage) ? est.usage : 0;
+    // Subtract reusable staged bytes from usage without exceeding `est.quota`.
+    return Math.max(0, est.quota - Math.max(0, usage - reusableBytes));
+  };
+
+  let available = availableOf(await safeStorageCall(storage, "estimate"));
+  // Proactively request persistent storage when within 64 MiB of the current quota.
+  if (requiredBytes + OPFS_QUOTA_HEADROOM_BYTES <= available) {
+    return;
+  }
+
+  const persisted = Boolean(await safeStorageCall(storage, "persisted", false));
+  if (!persisted && typeof storage.persist === "function") {
+    appendLog("Requesting persistent browser storage permission for large firmware download...");
+    await safeStorageCall(storage, "persist");
+    const updated = await safeStorageCall(storage, "estimate");
+    if (updated) available = availableOf(updated);
+  }
+
+  if (requiredBytes > available) {
+    const hint = persisted
+      ? "Clear cached files or select fewer components."
+      : "Allow persistent storage when prompted, clear cached files, or select fewer components.";
+    throw new Error(
+      `Insufficient browser storage quota: need ${formatBytes(requiredBytes)}, but only ${formatBytes(available)} is available. ${hint}`
+    );
+  }
+}
+
 function createOpfsTarget(buildKey, { model, region, version, info }) {
   return {
     kind: "opfs",
@@ -288,7 +376,21 @@ async function executeServerOperation(logTitle, targetKind, ui, bodyFn) {
   }
 }
 
-async function performDownload({ target, params, files = [], statusText, cancelLog, ui }) {
+async function performDownload({
+  target,
+  params,
+  files = [],
+  requiredBytes = 0,
+  statusText,
+  cancelLog,
+  ui,
+}) {
+  if (target.kind === "opfs") {
+    await ensureOpfsStorageQuota(requiredBytes, {
+      buildKey: target.buildKey,
+      entryNames: params.entryNames,
+    });
+  }
   ui?.onDownloadPrepare?.(statusText, files);
 
   const outcome = await runDownloadWorker({
@@ -312,24 +414,40 @@ async function performDownload({ target, params, files = [], statusText, cancelL
 }
 
 // --- Download Only Action ---
-export async function executeDownloadOnly({ selectedEntries = [], pickDirectory, ui } = {}) {
+export async function executeDownloadOnly({
+  selectedEntries = [],
+  pickDirectory = null,
+  onExportFiles = null,
+  ui,
+} = {}) {
   if (state.isBusy || state.serverQuerying) return;
   if (!state.fusBridge.connected) return;
   if (!state.serverInspect) return;
 
-  const { model, region, version } = state.serverInspect;
+  const { model, region, version, info } = state.serverInspect;
   const mode = state.serverOutputMode === "zip" ? "zip" : "entries";
 
   if (mode === "entries" && selectedEntries.length === 0) return;
 
+  const requiredBytes =
+    mode === "zip"
+      ? info.decryptedSize || info.encryptedSize || 0
+      : selectedEntries.reduce((sum, e) => sum + (e.uncompressedSize || 0), 0);
+
   await runExclusiveWithSetup(
     async () => {
-      const dirHandle = await pickDirectory();
-      if (!dirHandle) return false;
-      state.lastDownloadedDir = null;
-      return { target: { kind: "directory", dirHandle }, dirHandle };
+      let target;
+      if (typeof pickDirectory === "function") {
+        const dirHandle = await pickDirectory();
+        if (!dirHandle) return false;
+        target = { kind: "directory", dirHandle };
+      } else {
+        target = createOpfsTarget(`${info.fingerprintHex}:${mode}`, { model, region, version, info });
+      }
+      state.lastDownloaded = null;
+      return target;
     },
-    async ({ target, dirHandle }) => {
+    async (target) => {
       await executeServerOperation(
         `=== Starting Firmware Download (${model} / ${region} / ${version}) ===`,
         target.kind,
@@ -348,21 +466,45 @@ export async function executeDownloadOnly({ selectedEntries = [], pickDirectory,
               force: false,
             },
             files: mode === "entries" ? selectedEntries : [],
-            statusText: "Connecting to Samsung FUS...",
+            requiredBytes,
+            statusText:
+              target.kind === "opfs"
+                ? "Preparing browser cache & connecting to Samsung FUS..."
+                : "Connecting to Samsung FUS...",
             ui,
           });
           if (!result) return;
 
-          const hasOdin = (result.files || []).some((f) => f.component !== null);
+          const files = result.files || [];
+          const hasOdin = files.some((f) => f.component !== null);
           const canLoadIntoLocal = hasOdin && state.capabilities.canFlash;
-          if (canLoadIntoLocal) {
-            state.lastDownloadedDir = { dirHandle, files: result.files };
+
+          if (target.kind === "directory") {
+            const { dirHandle } = target;
+            if (canLoadIntoLocal) {
+              state.lastDownloaded = { kind: "directory", dirHandle, files };
+            }
+            const summary =
+              files.length === 1
+                ? `Downloaded ${files[0].name} to "${dirHandle.name}".`
+                : `Downloaded ${files.length} file(s) to "${dirHandle.name}".`;
+            ui?.onDownloadSuccess?.(summary, { canLoadIntoLocal });
+          } else {
+            const { buildKey } = target;
+            const opfsFiles = await readWantedOpfsFiles(
+              buildKey,
+              files.map((f) => f.name)
+            );
+            if (canLoadIntoLocal) {
+              state.lastDownloaded = { kind: "opfs", buildKey, files };
+            }
+            onExportFiles?.(opfsFiles);
+            const noun = opfsFiles.length === 1 ? "file" : "files";
+            ui?.onDownloadSuccess?.(
+              `Downloaded ${opfsFiles.length} ${noun}. Saving to your Downloads folder — if blocked, click Save Files above. Click Clear Cache when done to free browser storage.`,
+              { canLoadIntoLocal }
+            );
           }
-          const summary =
-            result.files.length === 1
-              ? `Downloaded ${result.files[0].name} to "${dirHandle.name}".`
-              : `Downloaded ${result.files.length} file(s) to "${dirHandle.name}".`;
-          ui?.onDownloadSuccess?.(summary, { canLoadIntoLocal });
 
           appendLog("=== Firmware Download Complete ===");
         }
@@ -432,7 +574,8 @@ export async function executeDownloadAndFlash({
 
   const { model, region, version, info } = state.serverInspect;
   const buildKey = `${info.fingerprintHex}:entries`;
-  state.lastDownloadedDir = null;
+  const requiredBytes = odinEntries.reduce((sum, e) => sum + (e.uncompressedSize || 0), 0);
+  state.lastDownloaded = null;
 
   await runExclusive(async () => {
     await executeServerOperation(
@@ -460,6 +603,7 @@ export async function executeDownloadAndFlash({
               force: false,
             },
             files: odinEntries,
+            requiredBytes,
             statusText: "Preparing OPFS cache & connecting to Samsung FUS...",
             cancelLog: "Download cancelled — OPFS partial checkpoint kept for resume.",
             ui,

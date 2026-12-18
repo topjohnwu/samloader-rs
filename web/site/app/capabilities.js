@@ -49,6 +49,12 @@ function isChromiumEngine(nav) {
   );
 }
 
+function isFirefoxEngine(nav) {
+  const ua = String(nav?.userAgent || "");
+  // Require both Gecko/ and Firefox/ so iOS WebKit browsers (e.g. FxiOS) are excluded.
+  return /\bFirefox\/\d+/i.test(ua) && /\bGecko\/\d+/i.test(ua);
+}
+
 function isMobileOrAndroid(nav) {
   const uaData = nav?.userAgentData;
   if (uaData) {
@@ -72,8 +78,8 @@ function isYandexBrowser(nav) {
 }
 
 /**
- * Checks whether the browser is Chromium-based and exposes File System Access
- * (`showDirectoryPicker`), OPFS, and Web Workers required for FUS downloading.
+ * Checks whether the browser supports OPFS (`getDirectory` + `FileSystemFileHandle.move`)
+ * and Web Workers (plus `showDirectoryPicker` on Chromium) required for FUS downloading.
  */
 function detectDownloadApiSupport(env) {
   const nav = env?.navigator;
@@ -82,21 +88,28 @@ function detectDownloadApiSupport(env) {
   if (!nav || !win) return false;
 
   if (
-    typeof win.showDirectoryPicker !== "function" ||
     typeof nav.storage?.getDirectory !== "function" ||
+    typeof win.FileSystemFileHandle?.prototype?.move !== "function" ||
     typeof WorkerCtor === "undefined"
   ) {
     return false;
   }
 
-  return isChromiumEngine(nav);
+  if (isChromiumEngine(nav)) {
+    return typeof win.showDirectoryPicker === "function";
+  }
+
+  return isFirefoxEngine(nav);
 }
 
 /**
- * Classifies how likely the Chromium browser supports installing Tampermonkey extensions.
+ * Classifies how likely the browser supports installing Tampermonkey extensions.
  * @returns {{ extensionSupport: "supported" | "unlikely" | "unknown", isEdgeAndroid: boolean }}
  */
 function detectExtensionSupport(nav) {
+  if (isFirefoxEngine(nav)) {
+    return { extensionSupport: "supported", isEdgeAndroid: false };
+  }
   if (!isChromiumEngine(nav)) {
     return { extensionSupport: "unlikely", isEdgeAndroid: false };
   }

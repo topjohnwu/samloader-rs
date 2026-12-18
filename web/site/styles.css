@@ -2586,6 +2586,7 @@ textarea {
   .device-pair-toolbar .btn,
   .device-actions-group .btn,
   .bridge-setup-actions .btn,
+  .opfs-cache-actions .btn,
   .server-lookup-actions .btn,
   .action-bar-group .btn {
     flex: 1 1 auto;
@@ -2593,7 +2594,6 @@ textarea {
 
   .device-normal-panel .btn,
   .opfs-cache-actions,
-  .opfs-cache-actions .btn,
   .server-custom-version-row .btn,
   .bridge-setup-actions {
     width: 100%;

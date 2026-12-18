@@ -26,6 +26,7 @@ function makeEnv({
   userAgentData = undefined,
   hasShowDirectoryPicker = true,
   hasOpfs = true,
+  hasOpfsMove = true,
   hasWorker = true,
   hasUsb = true,
   hasSerial = true,
@@ -39,6 +40,9 @@ function makeEnv({
   };
   const window = {
     ...(hasShowDirectoryPicker ? { showDirectoryPicker: async () => ({}) } : {}),
+    ...(hasOpfs && hasOpfsMove
+      ? { FileSystemFileHandle: { prototype: { move: async () => {} } } }
+      : {}),
   };
   return {
     navigator,
@@ -309,7 +313,41 @@ describe("detectBrowserCapabilities", () => {
     });
   });
 
-  test("browsers without File System Access API or non-Chromium engines disable downloading", () => {
+  test("Firefox with OPFS and Worker enables downloading and extension support", () => {
+    const desktopFirefox = detectBrowserCapabilities(
+      makeEnv({
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0",
+        hasShowDirectoryPicker: false,
+        hasUsb: false,
+        hasSerial: true,
+      })
+    );
+    assert.deepEqual(desktopFirefox, {
+      canFlash: true,
+      canDownload: true,
+      extensionSupport: "supported",
+      isEdgeAndroid: false,
+    });
+
+    const androidFirefox = detectBrowserCapabilities(
+      makeEnv({
+        userAgent:
+          "Mozilla/5.0 (Android 14; Mobile; rv:151.0) Gecko/151.0 Firefox/151.0",
+        hasShowDirectoryPicker: false,
+        hasUsb: false,
+        hasSerial: false,
+      })
+    );
+    assert.deepEqual(androidFirefox, {
+      canFlash: false,
+      canDownload: true,
+      extensionSupport: "supported",
+      isEdgeAndroid: false,
+    });
+  });
+
+  test("browsers missing required storage APIs or unsupported engines disable downloading", () => {
     const olderAndroidChrome = detectBrowserCapabilities(
       makeEnv({
         userAgent:
@@ -325,32 +363,51 @@ describe("detectBrowserCapabilities", () => {
       isEdgeAndroid: false,
     });
 
-    const desktopFirefox = detectBrowserCapabilities(
+    const firefoxWithoutOpfs = detectBrowserCapabilities(
       makeEnv({
         userAgent:
           "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:151.0) Gecko/20100101 Firefox/151.0",
         hasShowDirectoryPicker: false,
+        hasOpfs: false,
         hasUsb: false,
         hasSerial: true,
       })
     );
-    assert.deepEqual(desktopFirefox, {
+    assert.deepEqual(firefoxWithoutOpfs, {
       canFlash: true,
       canDownload: false,
       extensionSupport: "unlikely",
       isEdgeAndroid: false,
     });
 
-    const firefoxWithoutSerial = detectBrowserCapabilities(
+    const firefoxWithoutOpfsMove = detectBrowserCapabilities(
       makeEnv({
         userAgent:
-          "Mozilla/5.0 (Android 14; Mobile; rv:151.0) Gecko/151.0 Firefox/151.0",
+          "Mozilla/5.0 (Android 14; Mobile; rv:140.0) Gecko/140.0 Firefox/140.0",
+        hasShowDirectoryPicker: false,
+        hasOpfs: true,
+        hasOpfsMove: false,
+        hasUsb: false,
+        hasSerial: false,
+      })
+    );
+    assert.deepEqual(firefoxWithoutOpfsMove, {
+      canFlash: false,
+      canDownload: false,
+      extensionSupport: "unlikely",
+      isEdgeAndroid: false,
+    });
+
+    const fxIos = detectBrowserCapabilities(
+      makeEnv({
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/134.0 Mobile/15E148 Safari/605.1.15",
         hasShowDirectoryPicker: false,
         hasUsb: false,
         hasSerial: false,
       })
     );
-    assert.deepEqual(firefoxWithoutSerial, {
+    assert.deepEqual(fxIos, {
       canFlash: false,
       canDownload: false,
       extensionSupport: "unlikely",

@@ -46,7 +46,7 @@ Options:
 
 ## Web App
 
-Use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as a PWA for offline use. Powered by WebAssembly, it supports local flashing via WebUSB or Web Serial (`vcom`) on desktop and Android Chromium browsers as well as desktop Firefox 151+. On desktop and extension-capable Android Chromium browsers (such as Edge), pairing it with a Tampermonkey userscript also unlocks Samsung FUS firmware lookup, downloads, and **Download & Flash**.
+Use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as a PWA for offline use. Powered by WebAssembly, it supports local flashing via WebUSB or Web Serial (`vcom`) on desktop and Android Chromium browsers as well as desktop Firefox 151+. On desktop Chromium/Firefox and extension-capable Android browsers (such as Edge and Firefox for Android), pairing it with a Tampermonkey userscript also unlocks Samsung FUS firmware lookup, downloads, and **Download & Flash**.
 
 See [web/README.md](web/README.md) for full details and browser compatibility.
 

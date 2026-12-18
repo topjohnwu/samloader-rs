@@ -22,7 +22,8 @@ import {
   refreshOpfsCacheInfo,
 } from "../app/download.js";
 import { createTransferSpeedTracker, formatTransferMeta } from "../app/format.js";
-import { reportError } from "../app/logger.js";
+import { appendLog, reportError } from "../app/logger.js";
+import { getOpfsBuildFiles } from "../app/opfs.js";
 import { getDerivedState, state, subscribe } from "../app/state.js";
 import {
   beginOperation,
@@ -39,13 +40,63 @@ import {
 } from "./operation.js";
 import { announce, formatBytes } from "./util.js";
 
+let activeDownloadUrls = [];
+let activeDownloadTimers = [];
+let savingOpfsCache = false;
+
+function revokeDownloadUrls() {
+  for (const id of activeDownloadTimers) {
+    clearTimeout(id);
+  }
+  activeDownloadTimers = [];
+  for (const url of activeDownloadUrls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Ignore revoke errors
+    }
+  }
+  activeDownloadUrls = [];
+}
+
+function triggerBrowserFileDownloads(entries) {
+  revokeDownloadUrls();
+  entries
+    .filter((entry) => entry?.file)
+    .forEach(({ file }, i) => {
+      const url = URL.createObjectURL(file);
+      activeDownloadUrls.push(url);
+      const clickDownload = () => {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = file.name;
+        a.rel = "noopener";
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      };
+      if (i === 0) {
+        clickDownload();
+      } else {
+        activeDownloadTimers.push(setTimeout(clickDownload, i * 250));
+      }
+    });
+}
+
+function hasDirectoryPickerSupport() {
+  return typeof window !== "undefined" && typeof window.showDirectoryPicker === "function";
+}
+
 // --- OPFS Cache Banner ---
 function renderOpfsCacheBanner(info) {
   const banner = document.getElementById("opfs-cache-banner");
   const titleEl = document.getElementById("opfs-cache-title");
   const metaEl = document.getElementById("opfs-cache-meta");
+  const saveBtn = document.getElementById("btn-save-opfs-cache");
 
   if (!banner || !info) {
+    if (saveBtn) saveBtn.hidden = true;
     if (banner) banner.hidden = true;
     return;
   }
@@ -59,9 +110,26 @@ function renderOpfsCacheBanner(info) {
       ? `Cached build: ${label} · ${buildDesc}`
       : `Cached build: ${buildDesc}`;
   }
+  const hasCompleteFiles = Boolean(
+    info.complete && Array.isArray(info.files) && info.files.length > 0
+  );
+  const hasOdinFiles = hasCompleteFiles && info.files.some((f) => f.component !== null);
+  // Only offer Blob-based "Save Files" on browsers without `showDirectoryPicker`
+  // (e.g. Firefox); Android WebView's blob-download shim buffers files in RAM.
+  const showSave = hasCompleteFiles && !hasDirectoryPickerSupport();
   if (metaEl) {
-    const statusLabel = info.complete ? "Ready to flash" : "Partial download — resumable";
+    let statusLabel = "Partial download — resumable";
+    if (hasCompleteFiles) {
+      const actions = [
+        state.capabilities.canFlash && hasOdinFiles && "flash",
+        showSave && "save",
+      ].filter(Boolean);
+      statusLabel = actions.length > 0 ? `Ready to ${actions.join(" or ")}` : "Complete";
+    }
     metaEl.textContent = `${formatBytes(info.totalBytes || 0)} · ${statusLabel}`;
+  }
+  if (saveBtn) {
+    saveBtn.hidden = !showSave;
   }
   banner.hidden = false;
 }
@@ -79,6 +147,7 @@ function createDownloadUiCallbacks() {
       beginOperation({ statusText: "Preparing firmware..." });
     },
     onDownloadPrepare: (statusText, files = []) => {
+      revokeDownloadUrls();
       lastAnnouncedFile = null;
       lastFileIndex = 0;
       lastFileWritten = 0;
@@ -192,18 +261,50 @@ function createDownloadUiCallbacks() {
 }
 
 export function setupDownloadUi() {
+  const saveBtn = document.getElementById("btn-save-opfs-cache");
   const clearBtn = document.getElementById("btn-clear-opfs-cache");
   let lastCache = undefined;
+  let lastCanFlash = undefined;
   const render = (s, d) => {
-    if (s.opfsCache !== lastCache) {
+    const cacheChanged = s.opfsCache !== lastCache;
+    const canFlashChanged = s.capabilities.canFlash !== lastCanFlash;
+    if (cacheChanged) {
+      if (!s.opfsCache || s.opfsCache.buildKey !== lastCache?.buildKey) {
+        revokeDownloadUrls();
+      }
       lastCache = s.opfsCache;
+    }
+    if (cacheChanged || canFlashChanged) {
+      lastCanFlash = s.capabilities.canFlash;
       renderOpfsCacheBanner(s.opfsCache);
     }
+    if (saveBtn) saveBtn.disabled = d.serverBusy || savingOpfsCache;
     if (clearBtn) clearBtn.disabled = d.serverBusy;
   };
+  window.addEventListener("pagehide", revokeDownloadUrls);
   subscribe(render);
   render(state, getDerivedState(state));
   void refreshOpfsCacheInfo();
+}
+
+export async function handleSaveOpfsCache() {
+  if (savingOpfsCache || state.isBusy || state.serverQuerying) return;
+  const info = state.opfsCache;
+  if (!info?.complete || !info.buildKey) return;
+  const saveBtn = document.getElementById("btn-save-opfs-cache");
+  savingOpfsCache = true;
+  if (saveBtn) saveBtn.disabled = true;
+  try {
+    const files = await getOpfsBuildFiles(info.buildKey);
+    if (files.length === 0) return;
+    triggerBrowserFileDownloads(files);
+    appendLog(`Triggered browser save for ${files.length} cached file(s).`);
+  } catch (err) {
+    reportError(`Failed to save cached OPFS files: ${err?.message || err}`);
+  } finally {
+    savingOpfsCache = false;
+    if (saveBtn) saveBtn.disabled = getDerivedState(state).serverBusy;
+  }
 }
 
 export function handleClearOpfsCache() {
@@ -229,20 +330,24 @@ export async function handleLoadIntoLocalFlash(onSwitchToLocal) {
 }
 
 export async function handleDownloadOnly({ selectedEntries = [] } = {}) {
+  const hasDirectoryPicker = hasDirectoryPickerSupport();
   await executeDownloadOnly({
     selectedEntries,
-    pickDirectory: async () => {
-      // Pick a directory so single-file and full-ZIP downloads can store
-      // `.part.meta` sidecars for resumable transfers.
-      try {
-        return await window.showDirectoryPicker({ mode: "readwrite" });
-      } catch (err) {
-        if (err?.name !== "AbortError") {
-          reportError(`Could not open save location: ${err?.message || err}`);
+    pickDirectory: hasDirectoryPicker
+      ? async () => {
+          // Pick a directory so single-file and full-ZIP downloads can store
+          // `.part.meta` sidecars for resumable transfers.
+          try {
+            return await window.showDirectoryPicker({ mode: "readwrite" });
+          } catch (err) {
+            if (err?.name !== "AbortError") {
+              reportError(`Could not open save location: ${err?.message || err}`);
+            }
+            return false;
+          }
         }
-        return false;
-      }
-    },
+      : null,
+    onExportFiles: hasDirectoryPicker ? null : triggerBrowserFileDownloads,
     ui: createDownloadUiCallbacks(),
   });
 }

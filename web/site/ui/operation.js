@@ -177,7 +177,12 @@ export function endOperation() {
 export function setupOperationPanel() {
   const loadLocalBtn = document.getElementById("btn-load-into-local");
   subscribe((s) => {
-    if (loadLocalBtn) loadLocalBtn.disabled = s.isBusy;
+    if (loadLocalBtn) {
+      loadLocalBtn.disabled = s.isBusy;
+      if (!s.lastDownloaded) {
+        loadLocalBtn.hidden = true;
+      }
+    }
   });
 
   document.getElementById("btn-dismiss-result")?.addEventListener("click", hideOperationResult);

@@ -153,13 +153,13 @@ describe("samloader-fus-bridge.user.js security & discovery", () => {
     assert.equal(isBridgeOutdated("1.0.1", "1.0.0"), false);
     assert.equal(isBridgeOutdated("2.0.0", "1.0.0"), false);
   });
-  test("propagates builtin flag only when bridge sets builtin: true", async () => {
+  test("propagates builtin flag and exempts builtin bridges from userscript version gating", async () => {
     const prevWindow = globalThis.window;
     try {
       globalThis.window = {
         location: { origin: "https://samloader.test" },
         __samloaderFusBridge: {
-          version: EXPECTED_BRIDGE_VERSION,
+          version: "1.0.0",
           builtin: true,
           request() {
             return { abort() {} };
@@ -169,7 +169,7 @@ describe("samloader-fus-bridge.user.js security & discovery", () => {
       const status = await detectFusBridge(50);
       assert.deepEqual(status, {
         connected: true,
-        version: EXPECTED_BRIDGE_VERSION,
+        version: "1.0.0",
         outdated: false,
         builtin: true,
       });

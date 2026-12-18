@@ -90,8 +90,8 @@
       </div>
       <div class="card-body">
         <ul id="unsupported-browser-list" class="unsupported-list">
-          <li><strong>Downloading &amp; Flashing:</strong> Use a desktop Chromium browser (Chrome, Edge, Brave, or Opera), the samloader Android app, or an extension-capable Android browser (such as Microsoft Edge) with WebUSB/WebSerial and Tampermonkey.</li>
-          <li><strong>Why this browser isn't supported:</strong> This browser lacks WebUSB/WebSerial for flashing (e.g. Safari, iOS browsers, and mobile/older Firefox) and does not support Chromium's File System Access API and Tampermonkey bridge for downloads.</li>
+          <li><strong>Downloading &amp; Flashing:</strong> Use a desktop browser (Chrome, Edge, Brave, Opera, or Firefox 151+), the samloader Android app, or an extension-capable Android browser (Microsoft Edge for downloading &amp; flashing, or Firefox for downloading) with Tampermonkey.</li>
+          <li><strong>Why this browser isn't supported:</strong> This browser lacks WebUSB/WebSerial for flashing (e.g. Safari, iOS browsers, and older Firefox) and does not support the browser storage and Tampermonkey bridge APIs required for downloads.</li>
         </ul>
         <div id="unsupported-apk-actions" class="unsupported-actions" hidden>
           <a id="link-unsupported-apk" class="btn btn-sm btn-primary" href="samloader.apk" download>Download Android App (APK)</a>
@@ -214,7 +214,7 @@
 
       <div class="card-body">
         <!-- Samsung Server Panel -->
-        <div id="server-panel" class="server-panel">
+        <div id="server-panel" class="server-panel" hidden>
           <!-- Userscript Bridge Status / Warning Banner -->
           <div id="fus-bridge-banner" class="fus-bridge-banner">
             <div id="fus-bridge-setup" class="bridge-setup-banner" role="alert" hidden>
@@ -270,6 +270,7 @@
               <span id="opfs-cache-meta" class="opfs-cache-meta"></span>
             </div>
             <div class="opfs-cache-actions">
+              <button type="button" id="btn-save-opfs-cache" class="btn btn-sm btn-primary-outline" hidden>Save Files</button>
               <button type="button" id="btn-clear-opfs-cache" class="btn btn-sm btn-outline">Clear Cache</button>
             </div>
           </div>

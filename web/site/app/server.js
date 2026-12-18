@@ -34,10 +34,11 @@ function applyBridgeStatus(status) {
   const prev = state.fusBridge;
   const connected = Boolean(status?.connected);
   const version = typeof status?.version === "string" ? status.version : null;
-  const outdated = connected
-    ? Boolean(status?.outdated ?? isBridgeOutdated(version))
-    : false;
   const builtin = connected && Boolean(status?.builtin);
+  const outdated =
+    connected && !builtin
+      ? Boolean(status?.outdated ?? isBridgeOutdated(version))
+      : false;
   const next = {
     checked: true,
     connected,
