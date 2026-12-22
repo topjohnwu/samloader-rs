@@ -21,7 +21,7 @@ use std::error::Error;
 
 /// Prints the firmware versions available for a model and region.
 pub(crate) async fn run(args: CheckUpdateArgs) -> Result<(), Box<dyn Error>> {
-    let route = route::resolve(args.fus.cdn);
+    let route = route::resolve(args.fus.cdn).await;
     let client = FusClient::new()
         .map_err(|e| format!("{CLIENT_INIT_ERR}: {e}"))?
         .with_route(route);

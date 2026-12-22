@@ -16,14 +16,14 @@ mod part;
 mod progress;
 
 use super::route::{self, CLIENT_INIT_ERR, HISTORY_ERR};
-use crate::cli::DownloadArgs;
+use crate::cli::{CdnMode, DownloadArgs};
 use part::{PartFile, PartObserver, part_path_for};
 use progress::{CliObserver, FileLabel, TransferProgress};
 use samloader_fus::futures::future::try_join_all;
-use samloader_fus::http::ReqwestClient;
+use samloader_fus::http::{HttpClient, ReqwestClient};
 use samloader_fus::{
-    BinaryInform, DownloadSession, FusClient, OdinComponent, ParallelDataSource, Resumable,
-    TransferStart, ZipArchive, ZipEntry,
+    BinaryInform, DownloadSession, FusClient, FusRoute, OdinComponent, ParallelDataSource,
+    Resumable, TransferStart, ZipArchive, ZipEntry,
 };
 use std::error::Error;
 use std::io;
@@ -31,6 +31,9 @@ use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::watch;
+
+const VERSION_LABEL: &str = "Firmware Version";
+const FILE_COMPLETE_MSG: &str = "File already exists and is complete";
 
 fn is_complete(path: &Path, size_bounds: RangeInclusive<u64>) -> bool {
     !part_path_for(path).exists()
@@ -62,17 +65,71 @@ impl Drop for CancelGuard {
     }
 }
 
-async fn init_parallel_source(
-    client: FusClient<ReqwestClient>,
-    info: BinaryInform,
-    concurrency: usize,
-    observer: &Arc<CliObserver>,
-) -> Result<ParallelDataSource<DownloadSession<ReqwestClient>>, Box<dyn Error>> {
+fn raw_path(args: &DownloadArgs, info: &BinaryInform) -> PathBuf {
+    let zip_name = info.decrypted_filename();
+    match (&args.out_file, &args.out_dir) {
+        (Some(name), _) => PathBuf::from(name),
+        (None, Some(dir)) => PathBuf::from(dir).join(zip_name),
+        (None, None) => PathBuf::from(zip_name),
+    }
+}
+
+async fn start_session<C: HttpClient>(
+    client: FusClient<C>,
+    args: &DownloadArgs,
+    version: &mut Option<String>,
+) -> Result<Option<DownloadSession<C>>, Box<dyn Error>> {
+    let version = match version {
+        Some(v) => v,
+        None => version.insert(
+            client
+                .fetch_history(&args.fus.model, &args.fus.region)
+                .await
+                .map_err(|e| format!("{HISTORY_ERR}: {e}"))?
+                .latest,
+        ),
+    };
+    let info = client
+        .fetch_binary_info(&args.fus.model, &args.fus.region, version)
+        .await
+        .map_err(|e| format!("Failed to fetch binary info: {e}"))?;
+
+    // A complete raw ZIP doesn't need a download ticket or a CDN tail probe.
+    if args.no_extract && !args.force {
+        let path = raw_path(args, &info);
+        if is_complete(&path, info.decrypted_size_bounds()) {
+            println!("{VERSION_LABEL}: {}", info.version());
+            println!("{FILE_COMPLETE_MSG}: {}", path.display());
+            return Ok(None);
+        }
+    }
+
     let session = client
         .init_download(info)
         .await
         .map_err(|e| format!("Failed to initialize download: {e}"))?;
-    Ok(ParallelDataSource::new(session, concurrency).with_observer(Arc::clone(observer)))
+    Ok(Some(session))
+}
+
+async fn select_session<C: HttpClient>(
+    args: &DownloadArgs,
+    route: FusRoute,
+    mut new_client: impl FnMut() -> samloader_fus::Result<FusClient<C>>,
+) -> Result<Option<DownloadSession<C>>, Box<dyn Error>> {
+    let mut version = args.version.clone();
+    let mut client = |route| {
+        new_client()
+            .map(|client| client.with_route(route))
+            .map_err(|e| format!("{CLIENT_INIT_ERR}: {e}"))
+    };
+    match start_session(client(route)?, args, &mut version).await {
+        Err(err) if args.fus.cdn == CdnMode::Auto && route == FusRoute::China => {
+            // Reuse only the build, never the old client's cookies, nonce or ticket.
+            eprintln!("China FUS setup failed ({err}); retrying with global FUS");
+            start_session(client(FusRoute::Global)?, args, &mut version).await
+        }
+        result => result,
+    }
 }
 
 fn select_entries<'a>(
@@ -194,35 +251,21 @@ async fn transfer_file<S: Resumable>(
 }
 
 async fn download_raw(
-    client: FusClient<ReqwestClient>,
-    info: BinaryInform,
+    session: DownloadSession<ReqwestClient>,
     args: &DownloadArgs,
     concurrency: usize,
     checksum: [u8; 16],
     observer: Arc<CliObserver>,
 ) -> Result<(), Box<dyn Error>> {
-    let zip_name = info.decrypted_filename();
-    let final_path = match (&args.out_file, &args.out_dir) {
-        (Some(name), _) => PathBuf::from(name),
-        (None, Some(dir)) => PathBuf::from(dir).join(zip_name),
-        (None, None) => PathBuf::from(zip_name),
-    };
-
-    if !args.force && is_complete(&final_path, info.decrypted_size_bounds()) {
-        println!(
-            "File already exists and is complete: {}",
-            final_path.display()
-        );
-        return Ok(());
-    }
-
+    let final_path = raw_path(args, session.info());
     println!(
         "Downloading {} to {}",
-        info.filename(),
+        session.info().filename(),
         final_path.display()
     );
 
-    let parallel = init_parallel_source(client, info, concurrency, &observer).await?;
+    let parallel =
+        ParallelDataSource::new(session, concurrency).with_observer(Arc::clone(&observer));
     let mut cancel = CancelGuard::new();
 
     transfer_file(
@@ -238,8 +281,7 @@ async fn download_raw(
 }
 
 async fn download_archive(
-    client: FusClient<ReqwestClient>,
-    info: BinaryInform,
+    session: DownloadSession<ReqwestClient>,
     args: &DownloadArgs,
     concurrency: usize,
     checksum: [u8; 16],
@@ -248,7 +290,7 @@ async fn download_archive(
     let out_dir = match &args.out_dir {
         Some(dir) => PathBuf::from(dir),
         None => {
-            let zip_name = info.decrypted_filename();
+            let zip_name = session.info().decrypted_filename();
             let zip_stem = zip_name
                 .strip_suffix(".zip")
                 .or_else(|| zip_name.strip_suffix(".ZIP"))
@@ -257,8 +299,9 @@ async fn download_archive(
         }
     };
 
-    let filename = info.filename().to_owned();
-    let parallel = init_parallel_source(client, info, concurrency, &observer).await?;
+    let filename = session.info().filename().to_owned();
+    let parallel =
+        ParallelDataSource::new(session, concurrency).with_observer(Arc::clone(&observer));
     let archive = ZipArchive::open(parallel)
         .await
         .map_err(|e| format!("Failed to open firmware archive: {e}"))?;
@@ -270,10 +313,7 @@ async fn download_archive(
         let final_path = out_dir.join(entry.name());
         let size = entry.uncompressed_size();
         if !args.force && is_complete(&final_path, size..=size) {
-            println!(
-                "File already exists and is complete: {}",
-                final_path.display()
-            );
+            println!("{FILE_COMPLETE_MSG}: {}", final_path.display());
             continue;
         }
         to_open.push((entry, final_path));
@@ -325,45 +365,74 @@ async fn download_archive(
 
 /// Downloads and decrypts (and by default extracts) a firmware from Samsung's update servers.
 pub(crate) async fn run(args: DownloadArgs, verbose: bool) -> Result<(), Box<dyn Error>> {
-    let route = route::resolve(args.fus.cdn);
+    let route = route::resolve(args.fus.cdn).await;
     if verbose {
         eprintln!("FUS route: {route:?}");
     }
-    let client = FusClient::new()
-        .map_err(|e| format!("{CLIENT_INIT_ERR}: {e}"))?
-        .with_route(route);
-    let version = match &args.version {
-        Some(v) => v.clone(),
-        None => {
-            let version_info = client
-                .fetch_history(&args.fus.model, &args.fus.region)
-                .await
-                .map_err(|e| format!("{HISTORY_ERR}: {e}"))?;
-            version_info.latest
-        }
+    let Some(session) = select_session(&args, route, FusClient::new).await? else {
+        return Ok(());
     };
-    let info = client
-        .fetch_binary_info(&args.fus.model, &args.fus.region, &version)
-        .await
-        .map_err(|e| format!("Failed to fetch binary info: {e}"))?;
-
-    println!("Firmware Version: {}", info.version());
+    let info = session.info();
+    println!("{VERSION_LABEL}: {}", info.version());
 
     let concurrency = args.threads.max(1).min(usize::MAX as u64) as usize;
     let checksum = info.fingerprint();
     let observer = Arc::new(CliObserver::new(verbose));
 
     if args.no_extract {
-        download_raw(client, info, &args, concurrency, checksum, observer).await
+        download_raw(session, &args, concurrency, checksum, observer).await
     } else {
-        download_archive(client, info, &args, concurrency, checksum, observer).await
+        download_archive(session, &args, concurrency, checksum, observer).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::{Cli, Command};
+    use clap::Parser;
     use samloader_fus::futures::executor::block_on;
+    use samloader_fus::http::{HttpError, HttpRequest, ReqwestResponse};
+
+    struct MockClient(FusRoute);
+
+    impl HttpClient for MockClient {
+        type Response = ReqwestResponse;
+
+        async fn send(&self, req: HttpRequest<'_>) -> Result<Self::Response, HttpError> {
+            let origin = match self.0 {
+                FusRoute::China => "https://cnfussvr.sslcs.cdngc.net/",
+                FusRoute::Global => "https://neofussvr.sslcs.cdngc.net/",
+            };
+            assert!(req.url.starts_with(origin), "unexpected URL: {}", req.url);
+            Err(HttpError::Status(403))
+        }
+    }
+
+    #[test]
+    fn test_auto_china_session_fallback() {
+        use FusRoute::{China, Global};
+        let args = ["samloader", "download", "-m", "SM-TEST", "-r", "XAA"];
+        for (mode, routes) in [
+            ("auto", &[China, Global][..]),
+            ("auto", &[Global]),
+            ("cn", &[China]),
+        ] {
+            let cli = Cli::try_parse_from(args.into_iter().chain(["--cdn", mode, "-v", "A/B/C"]))
+                .unwrap();
+            let Command::Download(args) = cli.command else {
+                unreachable!()
+            };
+            let mut attempts = routes.iter();
+            let result = block_on(select_session(&args, routes[0], || {
+                let &route = attempts.next().expect("unexpected retry");
+                Ok(FusClient::with_client(MockClient(route)))
+            }));
+            assert_eq!(attempts.len(), 0, "missing retry");
+            let err = result.err().unwrap();
+            assert!(err.to_string().contains("HTTP status 403"), "{err}");
+        }
+    }
 
     fn build_empty_zip(names: &[&str]) -> Vec<u8> {
         let mut out = Vec::new();

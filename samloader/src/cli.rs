@@ -133,6 +133,7 @@ pub(crate) enum Command {
 pub(crate) enum CdnMode {
     Global,
     Cn,
+    Auto,
 }
 
 /// Options identifying a firmware on Samsung's update servers.
@@ -146,7 +147,7 @@ pub(crate) struct FusArgs {
     #[arg(short, long)]
     pub(crate) region: String,
 
-    /// FUS and download servers
+    /// FUS and download servers. Only auto asks Samsung to locate your public IP
     #[arg(long, value_enum, default_value = "global")]
     pub(crate) cdn: CdnMode,
 }
