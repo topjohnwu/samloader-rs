@@ -21,7 +21,7 @@ use crate::error::{Error, HttpError, Result};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::ReqwestClient;
 use crate::http::{HttpClient, HttpMethod, HttpRequest, HttpResponse, ensure_success};
-use crate::{auth, xml};
+use crate::{FusRoute, auth, xml};
 use futures::io::{AsyncRead, AsyncReadExt};
 use futures::lock::Mutex as AsyncMutex;
 use std::io;
@@ -29,7 +29,6 @@ use std::ops::RangeBounds;
 use std::sync::Mutex;
 use xml::{BinaryInform, VersionInfo};
 
-const FUS_HOST: &str = "https://neofussvr.sslcs.cdngc.net";
 const FUS_USER_AGENT: &str = "SMART 2.0";
 
 /// Queries and fetches the standard firmware `version.xml` document for the specified
@@ -76,6 +75,7 @@ async fn fetch_version_xml(
 /// through the `SmartHistory.do` endpoint.
 async fn fetch_smart_history(
     client: &impl HttpClient,
+    origin: &str,
     model: &str,
     region: &str,
 ) -> Result<VersionInfo> {
@@ -89,7 +89,7 @@ async fn fetch_smart_history(
     let resp = client
         .send(HttpRequest {
             method: HttpMethod::Post,
-            url: &format!("{FUS_HOST}/SmartHistory.do"),
+            url: &format!("{origin}/SmartHistory.do"),
             headers: &headers,
             body: Some(req_xml.as_bytes()),
         })
@@ -120,6 +120,7 @@ impl AuthState {
 /// with the Samsung Firmware Update Server (FUS).
 pub struct FusClient<C> {
     client: C,
+    route: Option<FusRoute>,
     auth_state: Mutex<AuthState>,
     /// Serializes authenticated FUS control-plane RPCs across
     /// `ensure_nonce -> build XML (<LOGIC_CHECK>) -> POST -> nonce rotation`.
@@ -141,9 +142,24 @@ impl<C: HttpClient> FusClient<C> {
     pub fn with_client(client: C) -> Self {
         Self {
             client,
+            route: None,
             auth_state: Mutex::new(AuthState::default()),
             rpc_lock: AsyncMutex::new(()),
         }
+    }
+
+    /// Selects paired FUS and download servers before opening a session.
+    pub fn with_route(mut self, route: FusRoute) -> Self {
+        if self.route != Some(route) {
+            // Nonces are scoped to the server that issued them.
+            self.auth_state = Mutex::new(AuthState::default());
+            self.route = Some(route);
+        }
+        self
+    }
+
+    fn control_origin(&self) -> &'static str {
+        self.route.unwrap_or(FusRoute::Global).control_origin()
     }
 
     async fn generate_nonce_locked(&self) -> Result<String> {
@@ -173,7 +189,7 @@ impl<C: HttpClient> FusClient<C> {
     /// Fetches the historical list of released firmware versions for the target model and region,
     /// reusing this client's underlying HTTP transport.
     pub async fn fetch_history(&self, model: &str, region: &str) -> Result<VersionInfo> {
-        match fetch_smart_history(&self.client, model, region).await {
+        match fetch_smart_history(&self.client, self.control_origin(), model, region).await {
             Ok(info) => Ok(info),
             Err(_) => fetch_version_xml(&self.client, model, region).await,
         }
@@ -203,7 +219,7 @@ impl<C: HttpClient> FusClient<C> {
         path: &str,
         data: &str,
     ) -> std::result::Result<C::Response, HttpError> {
-        let url = format!("{FUS_HOST}/{path}");
+        let url = format!("{}/{path}", self.control_origin());
         let auth_val = self.auth_state.lock().unwrap().auth_header();
         let headers = [
             ("Authorization", auth_val.as_str()),
@@ -340,8 +356,13 @@ impl<C: HttpClient> DownloadSession<C> {
             &headers[..2]
         };
 
+        let origin = self
+            .client
+            .route
+            .unwrap_or(FusRoute::Global)
+            .download_origin();
         let url = format!(
-            "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file={}{}",
+            "{origin}/NF_SmartDownloadBinaryForMass.do?file={}{}",
             self.info.path, self.info.filename
         );
         let resp = self
@@ -364,8 +385,7 @@ impl<C: HttpClient> DownloadSession<C> {
         ensure_success(resp)
     }
 
-    /// Re-establish the session after the auth token expired (HTTP 401),
-    /// rewriting the shared `nonce`/`auth`.
+    /// Re-establish an expired session, rewriting the shared `nonce`/`auth`.
     async fn reauthenticate(&self, gen_seen: u64) {
         let mut generation = self.reauth_gen.lock().await;
         if *generation != gen_seen {
@@ -421,7 +441,11 @@ impl<C: HttpClient> DataSource for DownloadSession<C> {
             .fetch_range_once(aligned.http_start, aligned.http_end)
             .await
         {
-            Err(HttpError::Status(401)) => {
+            // The China CDN also returns 403 for expired download tickets.
+            Err(HttpError::Status(status))
+                if status == 401
+                    || (status == 403 && self.client.route == Some(FusRoute::China)) =>
+            {
                 self.reauthenticate(gen_used).await;
                 self.fetch_range_once(aligned.http_start, aligned.http_end)
                     .await
@@ -447,6 +471,10 @@ mod tests {
     use futures::executor::block_on;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const GLOBAL_FUS: &str = "https://neofussvr.sslcs.cdngc.net/";
+    const CHINA_FUS: &str = "https://cnfussvr.sslcs.cdngc.net/";
+    const CHINA_CDN: &str = "https://cloud-cnfussvr.sslcs.cdngc.net/";
 
     async fn session_from_mock(
         client: MockClient,
@@ -485,6 +513,19 @@ mod tests {
 
     #[test]
     fn test_fus_client_handshake_inform_init_and_history_fallback() {
+        for (route, control, download) in [
+            (
+                None,
+                GLOBAL_FUS,
+                "http://cloud-neofussvr.samsungmobile.com/",
+            ),
+            (Some(FusRoute::China), CHINA_FUS, CHINA_CDN),
+        ] {
+            check_handshake(route, control, download);
+        }
+    }
+
+    fn check_handshake(route: Option<FusRoute>, control: &'static str, download: &'static str) {
         let plaintext: Vec<u8> = (0..43_u8).map(|i| i.wrapping_mul(3)).collect();
         let ciphertext = Arc::new(encrypt_pkcs7(&plaintext));
         let enc_len = ciphertext.len();
@@ -511,6 +552,9 @@ mod tests {
         let client = MockClient::from_handler(move |req| {
             let auth_hdr = req.header("Authorization").unwrap_or_default().to_owned();
             seen_auth_clone.lock().unwrap().push(auth_hdr);
+            if req.method == HttpMethod::Post {
+                assert!(req.url.starts_with(control), "{}", req.url);
+            }
 
             if req.url.contains("NF_SmartDownloadGenerateNonce.do") {
                 return Box::pin(async {
@@ -536,13 +580,17 @@ mod tests {
                 let xml = b"<versioninfo><firmware><version><latest>A/B/C</latest></version></firmware></versioninfo>".to_vec();
                 return Box::pin(async move { Ok(MockResponse::ok_bytes(xml)) });
             }
+            assert!(req.url.starts_with(download), "{}", req.url);
             let (s, e) = parse_http_range(req.header("Range"), data.len());
             let slice = data[s..e].to_vec();
             Box::pin(async move { Ok(MockResponse::partial_bytes(slice)) })
         });
 
         block_on(async {
-            let fus = FusClient::with_client(client);
+            let mut fus = FusClient::with_client(client);
+            if let Some(route) = route {
+                fus = fus.with_route(route);
+            }
             assert!(seen_auth.lock().unwrap().is_empty());
 
             // SmartHistory.do fails with 503 -> falls back cleanly to version.xml without GenerateNonce
@@ -669,6 +717,11 @@ mod tests {
             r2.unwrap();
             assert_eq!(nonce_calls.load(Ordering::SeqCst), 1);
             assert_eq!(inform_calls.load(Ordering::SeqCst), 2);
+
+            // Changing servers must discard the rotated nonce from the first server.
+            let switched = fus.with_route(FusRoute::China);
+            assert_eq!(switched.ensure_nonce_locked().await.unwrap(), INIT_NONCE);
+            assert_eq!(nonce_calls.load(Ordering::SeqCst), 2);
 
             // Absent or empty `nonce` header on GenerateNonce is rejected before BinaryInform
             for empty_val in [None, Some("")] {
@@ -868,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn test_download_session_401_reauth_and_invalid_size() {
+    fn test_download_session_reauth_and_invalid_size() {
         let plaintext: Vec<u8> = (0..43_u8).map(|i| i.wrapping_mul(7)).collect();
         let ciphertext = Arc::new(encrypt_pkcs7(&plaintext));
         let base_info = BinaryInform {
@@ -897,26 +950,33 @@ mod tests {
             .err()
             .unwrap();
             assert!(matches!(err, Error::InvalidResponse(_)));
+        });
 
-            // Mid-download HTTP 401 rotates nonce via GenerateNonce + BinaryInitForMass
-            // once across concurrent tasks and retries with the refreshed Authorization header.
+        let check_reauth = async |route: FusRoute, status: u16, denied_attempts: Option<usize>| {
             let fresh_nonce = "NEWNONCE12345678";
             let expected_auth_hdr =
                 auth::format_auth_header(fresh_nonce, &auth::decrypt_nonce(fresh_nonce));
             let nonce_calls = Arc::new(AtomicUsize::new(0));
             let init_calls = Arc::new(AtomicUsize::new(0));
-            let probe_done = Arc::new(AtomicUsize::new(0));
+            let rejections = Arc::new(AtomicUsize::new(0));
+            let probe_done = AtomicBool::new(false);
             let data = Arc::clone(&ciphertext);
-            let exp_auth = expected_auth_hdr.clone();
             let nc = Arc::clone(&nonce_calls);
             let ic = Arc::clone(&init_calls);
-            let pd = Arc::clone(&probe_done);
+            let rejected = Arc::clone(&rejections);
 
             let client = MockClient::from_handler(move |req| {
+                if req.method == HttpMethod::Post {
+                    assert!(req.url.starts_with(route.control_origin()));
+                }
                 if req.url.contains("NF_SmartDownloadGenerateNonce.do") {
-                    nc.fetch_add(1, Ordering::SeqCst);
+                    let nonce = if nc.fetch_add(1, Ordering::SeqCst) == 0 {
+                        "INITNONCE1234567"
+                    } else {
+                        fresh_nonce
+                    };
                     return Box::pin(async move {
-                        Ok(MockResponse::ok_bytes(Vec::new()).with_header("nonce", fresh_nonce))
+                        Ok(MockResponse::ok_bytes(Vec::new()).with_header("nonce", nonce))
                     });
                 }
                 if req.url.contains("NF_SmartDownloadBinaryInitForMass.do") {
@@ -925,27 +985,46 @@ mod tests {
                     return Box::pin(async move { Ok(MockResponse::ok_bytes(ok_xml)) });
                 }
 
+                assert!(req.url.starts_with(route.download_origin()));
+                let is_probe = !probe_done.swap(true, Ordering::SeqCst);
                 let auth_hdr = req.header("Authorization").unwrap_or_default();
-                let is_probe = pd.fetch_add(1, Ordering::SeqCst) == 0;
-                if !is_probe && auth_hdr != exp_auth {
-                    return Box::pin(async { Err(HttpError::Status(401)) });
+                if !is_probe && (denied_attempts.is_some() || auth_hdr != expected_auth_hdr) {
+                    let attempt = rejected.fetch_add(1, Ordering::SeqCst);
+                    assert!(attempt < denied_attempts.unwrap_or(2), "unexpected retry");
+                    // Let both reads send the expired ticket before either refreshes it.
+                    let mut yielded = false;
+                    return Box::pin(futures::future::poll_fn(move |cx| {
+                        if yielded {
+                            return std::task::Poll::Ready(Err(HttpError::Status(status)));
+                        }
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }));
                 }
 
-                let range_hdr = req.header("Range");
-                let (s, e) = parse_http_range(range_hdr, data.len());
-                let is_partial = range_hdr.is_some();
-                let bytes = data[s..e].to_vec();
-                Box::pin(async move {
-                    Ok(if is_partial {
-                        MockResponse::partial_bytes(bytes)
-                    } else {
-                        MockResponse::ok_bytes(bytes)
-                    })
-                })
+                let (s, e) = parse_http_range(req.header("Range"), data.len());
+                let response = MockResponse::partial_bytes(data[s..e].to_vec()).with_header(
+                    "Content-Range",
+                    format!("Bytes {s}-{}/{}", e - 1, data.len()),
+                );
+                Box::pin(async move { Ok(response) })
             });
 
-            let session = session_from_mock(client, base_info).await.unwrap();
+            let session = FusClient::with_client(client)
+                .with_route(route)
+                .init_download(base_info.clone())
+                .await
+                .unwrap();
             assert_eq!(session.size(), 43);
+
+            if let Some(attempts) = denied_attempts {
+                let err = session.fetch_range(0..20).await.err().unwrap();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert_eq!(rejections.load(Ordering::SeqCst), attempts);
+                assert_eq!(init_calls.load(Ordering::SeqCst), attempts);
+                return;
+            }
 
             let (r1, r2) = futures::join!(session.fetch_range(0..20), session.fetch_range(20..43));
             let mut out1 = Vec::new();
@@ -954,8 +1033,19 @@ mod tests {
             r2.unwrap().read_to_end(&mut out2).await.unwrap();
             assert_eq!(out1, &plaintext[..20]);
             assert_eq!(out2, &plaintext[20..]);
-            assert_eq!(nonce_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+            // One initial handshake and only one refresh across both reads.
+            assert_eq!(rejections.load(Ordering::SeqCst), 2);
+            assert_eq!(nonce_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+        };
+
+        block_on(async {
+            check_reauth(FusRoute::Global, 401, None).await;
+            check_reauth(FusRoute::China, 401, None).await;
+            check_reauth(FusRoute::China, 403, None).await;
+            // A persistent 403 gets one attempt on Global and one retry in China.
+            check_reauth(FusRoute::Global, 403, Some(1)).await;
+            check_reauth(FusRoute::China, 403, Some(2)).await;
         });
     }
 
