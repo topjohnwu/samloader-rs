@@ -21,7 +21,11 @@ import {
   loadLastDownloadIntoLocalSlots,
   refreshOpfsCacheInfo,
 } from "../app/download.js";
-import { createTransferSpeedTracker, formatTransferMeta } from "../app/format.js";
+import {
+  createProgressThrottler,
+  createTransferSpeedTracker,
+  formatTransferMeta,
+} from "../app/format.js";
 import { appendLog, reportError } from "../app/logger.js";
 import { getOpfsBuildFiles } from "../app/opfs.js";
 import { getDerivedState, state, subscribe } from "../app/state.js";
@@ -135,12 +139,66 @@ function renderOpfsCacheBanner(info) {
 }
 
 // --- Download Progress & Result UI Adapter ---
+const DOWNLOAD_PROGRESS_UPDATE_MS = 1000;
+
 function createDownloadUiCallbacks() {
   let lastAnnouncedFile = null;
   let lastFileIndex = 0;
+  let lastRenderedFileIndex = 0;
   let lastFileWritten = 0;
+  let lastWireBytes = 0;
   let sessionOutBytes = 0;
   const speedTracker = createTransferSpeedTracker();
+
+  const renderProgress = ({ data, params, outBytes }, nowMs) => {
+    const {
+      fileIndex,
+      fileCount,
+      fileName,
+      fileWritten = 0,
+      fileTotal = 0,
+      overallWritten = 0,
+      overallTotal = 0,
+      wireBytes = 0,
+      percent = 0,
+    } = data;
+
+    lastRenderedFileIndex = fileIndex;
+
+    const { wireSpeed, outSpeed } = speedTracker.update(wireBytes, outBytes, nowMs);
+    const displaySpeed = wireSpeed >= 1024 ? wireSpeed : 0;
+    const calcEta = (remaining) =>
+      outSpeed > 1024 && remaining > 0 ? remaining / outSpeed : null;
+
+    const multiFile = hasMultipleDownloadRows();
+    const statusText = multiFile
+      ? `Downloading firmware (${fileIndex} of ${fileCount})`
+      : `Downloading ${fileName || params.version}...`;
+
+    updateOperationProgress({
+      statusText,
+      percent,
+      detailText: formatTransferMeta({
+        written: overallWritten,
+        total: overallTotal,
+        speed: displaySpeed,
+        etaSecs: calcEta(Math.max(0, overallTotal - overallWritten)),
+      }),
+    });
+
+    updateDownloadFileRow(fileName, {
+      written: fileWritten,
+      total: fileTotal,
+      speed: displaySpeed,
+      etaSecs: calcEta(Math.max(0, fileTotal - fileWritten)),
+    });
+  };
+
+  const progressThrottler = createProgressThrottler({
+    intervalMs: DOWNLOAD_PROGRESS_UPDATE_MS,
+    steadyTick: true,
+    onUpdate: renderProgress,
+  });
 
   return {
     onOperationStart: () => {
@@ -150,9 +208,12 @@ function createDownloadUiCallbacks() {
       revokeDownloadUrls();
       lastAnnouncedFile = null;
       lastFileIndex = 0;
+      lastRenderedFileIndex = 0;
       lastFileWritten = 0;
+      lastWireBytes = 0;
       sessionOutBytes = 0;
       speedTracker.reset();
+      progressThrottler.reset();
       initDownloadFileRows(files);
       updateOperationProgress({ statusText, percent: 0, detailText: "" });
     },
@@ -162,6 +223,7 @@ function createDownloadUiCallbacks() {
         disabled: false,
         label: "Cancel",
         onCancel: () => {
+          progressThrottler.cancel();
           setCancelOperationButton({ visible: true, disabled: true, label: "Cancelling..." });
           updateOperationProgress({ statusText: "Cancelling download and saving checkpoint..." });
           cancelFn();
@@ -169,17 +231,7 @@ function createDownloadUiCallbacks() {
       });
     },
     onProgress: (data, params) => {
-      const {
-        fileIndex,
-        fileCount,
-        fileName,
-        fileWritten = 0,
-        fileTotal = 0,
-        overallWritten = 0,
-        overallTotal = 0,
-        wireBytes = 0,
-        percent = 0,
-      } = data;
+      const { fileIndex, fileCount, fileName, fileWritten = 0, wireBytes = 0 } = data;
 
       if (fileIndex !== lastFileIndex) {
         lastFileIndex = fileIndex;
@@ -188,58 +240,62 @@ function createDownloadUiCallbacks() {
         sessionOutBytes += Math.max(0, fileWritten - lastFileWritten);
         lastFileWritten = fileWritten;
       }
+      lastWireBytes = wireBytes;
 
-      const { wireSpeed, outSpeed } = speedTracker.update(wireBytes, sessionOutBytes);
-      const calcEta = (remaining) =>
-        outSpeed > 1024 && remaining > 0 ? remaining / outSpeed : null;
-
-      const multiFile = hasMultipleDownloadRows();
-      const statusText = multiFile
-        ? `Downloading firmware (${fileIndex} of ${fileCount})`
-        : `Downloading ${fileName || params.version}...`;
+      speedTracker.update(wireBytes, sessionOutBytes);
 
       if (fileName && fileName !== lastAnnouncedFile) {
         lastAnnouncedFile = fileName;
-        announce(multiFile ? `Downloading ${fileName} (${fileIndex} of ${fileCount})` : statusText);
+        const multiFile = hasMultipleDownloadRows();
+        announce(
+          multiFile
+            ? `Downloading ${fileName} (${fileIndex} of ${fileCount})`
+            : `Downloading ${fileName || params.version}...`
+        );
       }
 
-      updateOperationProgress({
-        statusText,
-        percent,
-        detailText: formatTransferMeta({
-          written: overallWritten,
-          total: overallTotal,
-          speed: wireSpeed,
-          etaSecs: calcEta(Math.max(0, overallTotal - overallWritten)),
-        }),
-      });
-
-      updateDownloadFileRow(fileName, {
-        written: fileWritten,
-        total: fileTotal,
-        speed: wireSpeed,
-        etaSecs: calcEta(Math.max(0, fileTotal - fileWritten)),
-      });
+      progressThrottler.push(
+        { data, params, outBytes: sessionOutBytes },
+        { immediate: fileIndex !== lastRenderedFileIndex }
+      );
     },
     onFileDone: (data) => {
-      const { fileName, skipped, size, overallWritten, overallTotal } = data || {};
+      progressThrottler.cancel();
+      const { fileName, skipped, size, overallWritten = 0, overallTotal = 0 } = data || {};
       if (overallTotal > 0) {
+        const isComplete = overallWritten >= overallTotal;
+        let speed = 0;
+        let etaSecs = null;
+        if (!isComplete && lastWireBytes > 0) {
+          const { wireSpeed, outSpeed } = speedTracker.update(lastWireBytes, sessionOutBytes);
+          if (wireSpeed >= 1024) speed = wireSpeed;
+          if (outSpeed > 1024) etaSecs = (overallTotal - overallWritten) / outSpeed;
+        }
         updateOperationProgress({
           percent: (overallWritten / overallTotal) * 100,
+          detailText: formatTransferMeta({
+            written: overallWritten,
+            total: overallTotal,
+            speed,
+            etaSecs,
+          }),
         });
       }
       markDownloadFileDone(fileName, { skipped, size });
     },
     onCancelled: (cancelMsg) => {
+      progressThrottler.cancel();
       showOperationResult("warning", cancelMsg);
       announce("Download cancelled");
     },
     onDownloadSuccess: (summary, { canLoadIntoLocal }) => {
+      progressThrottler.cancel();
       updateOperationProgress({ percent: 100 });
       showOperationResult("success", summary, { showLoadIntoLocal: canLoadIntoLocal });
       announce("Download complete");
     },
     onBeforeFlash: () => {
+      progressThrottler.cancel();
       clearDownloadFileRows();
       setCancelOperationButton({ visible: false });
     },
@@ -250,11 +306,13 @@ function createDownloadUiCallbacks() {
       );
     },
     onOperationError: (err) => {
+      progressThrottler.cancel();
       const firstLine = String(err?.message || err).split("\n")[0];
       showOperationResult("error", `Download failed: ${firstLine}`, { showLog: true });
       announce("Download failed");
     },
     onOperationFinally: () => {
+      progressThrottler.reset();
       endOperation();
     },
   };

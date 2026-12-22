@@ -37,7 +37,7 @@ use web_sys::AbortSignal;
 
 const CHECKPOINT_INTERVAL: u64 = 128 * 1024 * 1024;
 const CHECKPOINT_MAX_WAIT: Duration = Duration::from_secs(15);
-const PROGRESS_THROTTLE_MS: f64 = 100.0;
+const PROGRESS_THROTTLE_MS: f64 = 250.0;
 const DEFAULT_CONCURRENCY: usize = 4;
 const MIN_CONCURRENCY: usize = 1;
 const MAX_BUFFERED_CONCURRENCY: usize = 4;
@@ -376,6 +376,9 @@ impl ProgressState {
 
 impl TransferObserver for ProgressState {
     fn on_bytes(&self, wire_bytes: u64, _net_bytes: u64) {
+        if !self.active.get() {
+            return;
+        }
         self.wire_bytes
             .set(self.wire_bytes.get().saturating_add(wire_bytes));
         self.emit_progress(false);

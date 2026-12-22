@@ -1683,6 +1683,7 @@ textarea {
 .flash-detail-text {
   min-height: 1.25em;
   font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
   color: var(--md-sys-color-on-surface-variant);
 }
 
@@ -1765,6 +1766,7 @@ textarea {
 
 .download-file-meta {
   min-height: 1.1em;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Outcome of the last flash */

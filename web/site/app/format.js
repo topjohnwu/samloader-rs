@@ -75,6 +75,90 @@ export function createTransferSpeedTracker({
   return { update, reset };
 }
 
+/**
+ * Leading+trailing throttler that invokes `onUpdate(value, nowMs)` at most once per
+ * `intervalMs` (default 1 s), while allowing callers to emit immediately on discrete
+ * transitions (such as starting a new file) via `{ immediate: true }`.
+ * When `steadyTick` is enabled, continues invoking `onUpdate` with the latest value
+ * once per `intervalMs` until `cancel()` or `reset()` so stalled rates decay smoothly.
+ */
+export function createProgressThrottler({
+  intervalMs = 1000,
+  steadyTick = false,
+  onUpdate,
+  now = () => performance.now(),
+  setTimer = (fn, delay) => setTimeout(fn, delay),
+  clearTimer = (id) => clearTimeout(id),
+} = {}) {
+  let lastEmitMs = -Infinity;
+  let timerId = null;
+  let hasLatest = false;
+  let latestValue;
+  let dirty = false;
+
+  function clearTimerOnly() {
+    if (timerId !== null) {
+      clearTimer(timerId);
+      timerId = null;
+    }
+  }
+
+  function scheduleNext(delayMs) {
+    if (timerId === null) {
+      timerId = setTimer(tick, Math.max(0, delayMs));
+    }
+  }
+
+  function cancel() {
+    clearTimerOnly();
+    hasLatest = false;
+    latestValue = undefined;
+    dirty = false;
+  }
+
+  function emit(value, nowMs) {
+    clearTimerOnly();
+    lastEmitMs = nowMs;
+    dirty = false;
+    onUpdate?.(value, nowMs);
+    if (steadyTick && hasLatest) {
+      scheduleNext(intervalMs);
+    }
+  }
+
+  function tick() {
+    timerId = null;
+    if (!hasLatest || (!dirty && !steadyTick)) return;
+    const nowMs = now();
+    lastEmitMs = nowMs;
+    dirty = false;
+    onUpdate?.(latestValue, nowMs);
+    if (steadyTick && hasLatest) {
+      scheduleNext(intervalMs);
+    }
+  }
+
+  function push(value, { immediate = false } = {}) {
+    latestValue = value;
+    hasLatest = true;
+    const nowMs = now();
+    const elapsed = nowMs - lastEmitMs;
+    if (immediate || lastEmitMs === -Infinity || nowMs < lastEmitMs || elapsed >= intervalMs) {
+      emit(value, nowMs);
+      return;
+    }
+    dirty = true;
+    scheduleNext(intervalMs - elapsed);
+  }
+
+  function reset() {
+    cancel();
+    lastEmitMs = -Infinity;
+  }
+
+  return { push, cancel, reset };
+}
+
 export function formatTransferMeta({ written = 0, total = 0, speed = 0, etaSecs = null } = {}) {
   const parts = [];
   if (total > 0) {
