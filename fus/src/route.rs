@@ -40,7 +40,7 @@ impl FusRoute {
 
     pub(crate) fn download_origin(self) -> &'static str {
         match self {
-            Self::Global => "http://cloud-neofussvr.samsungmobile.com",
+            Self::Global => "https://cloud-neofussvr.samsungmobile.com",
             Self::China => "https://cloud-cnfussvr.sslcs.cdngc.net",
         }
     }

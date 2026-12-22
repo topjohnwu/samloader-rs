@@ -29,6 +29,8 @@ use std::ops::RangeBounds;
 use std::sync::Mutex;
 use xml::{BinaryInform, VersionInfo};
 
+// Older Web and Android relays only accept this HTTP download origin.
+const GLOBAL_HTTP_DOWNLOAD_ORIGIN: &str = "http://cloud-neofussvr.samsungmobile.com";
 const FUS_USER_AGENT: &str = "SMART 2.0";
 
 /// Queries and fetches the standard firmware `version.xml` document for the specified
@@ -148,7 +150,9 @@ impl<C: HttpClient> FusClient<C> {
         }
     }
 
-    /// Selects paired FUS and download servers before opening a session.
+    /// Selects paired HTTPS FUS and download servers before opening a session.
+    /// Without an explicit route, the original global HTTP download URL is
+    /// retained for compatibility with existing relays.
     pub fn with_route(mut self, route: FusRoute) -> Self {
         if self.route != Some(route) {
             // Nonces are scoped to the server that issued them.
@@ -359,8 +363,7 @@ impl<C: HttpClient> DownloadSession<C> {
         let origin = self
             .client
             .route
-            .unwrap_or(FusRoute::Global)
-            .download_origin();
+            .map_or(GLOBAL_HTTP_DOWNLOAD_ORIGIN, FusRoute::download_origin);
         let url = format!(
             "{origin}/NF_SmartDownloadBinaryForMass.do?file={}{}",
             self.info.path, self.info.filename
@@ -518,6 +521,11 @@ mod tests {
                 None,
                 GLOBAL_FUS,
                 "http://cloud-neofussvr.samsungmobile.com/",
+            ),
+            (
+                Some(FusRoute::Global),
+                GLOBAL_FUS,
+                "https://cloud-neofussvr.samsungmobile.com/",
             ),
             (Some(FusRoute::China), CHINA_FUS, CHINA_CDN),
         ] {
