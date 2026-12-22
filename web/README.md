@@ -18,11 +18,17 @@ Browser-based Samsung firmware downloader and Odin flasher powered by [`samloade
 
 ## FUS Bridge Userscript
 
-Samsung FUS servers block cross-origin browser requests (CORS) and serve encrypted firmware over plain HTTP. To access Samsung servers directly from a browser without a proxy, **Samsung Server** mode uses [`samloader-fus-bridge.user.js`](site/samloader-fus-bridge.user.js) (restricted strictly to Samsung's three FUS hosts):
+Samsung FUS blocks cross-origin browser requests (CORS). To access Samsung servers directly from a browser without a proxy, **Samsung Server** mode uses [`samloader-fus-bridge.user.js`](site/samloader-fus-bridge.user.js), restricted to allowlisted Samsung endpoints:
 
 1. Install **Tampermonkey** (on Chrome MV3, enable **Allow User Scripts** / Developer Mode for the extension).
 2. Click **Install Script** in the web UI banner.
 3. Click **Reload Page** to connect.
+
+### Download server
+
+The web app and Android app share the **Download server** selector. **Global** (default) and **Mainland China** pin the FUS service and HTTPS download server without an IP lookup. **Auto (by IP)** asks Samsung's gateway to select a service. If the lookup fails or takes longer than four seconds, a note below the selector explains that the app is using Global. Auto stays selected for the next lookup. Only automatically selected China sessions retry setup once on Global. Transfers stay on one server. The firmware region is still set by **Region / CSC**.
+
+The selector is enabled only when the helper script or Android bridge advertises regional FUS support. Otherwise, the app continues to use the original global service, even if a different preference was saved.
 
 ## Building & Running Locally
 

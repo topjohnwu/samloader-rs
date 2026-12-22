@@ -44,6 +44,21 @@ Options:
   -V, --version                    Print version
 ```
 
+### Firmware servers
+
+`check-update` and `download` accept `--cdn global` (default), `--cdn cn` (mainland China), or `--cdn auto`. This selects both the FUS service and the HTTPS download server. The CSC (`-r`) still selects the firmware.
+
+```bash
+samloader check-update -m SM-S931U1 -r XAA --cdn auto
+samloader download -m SM-S931U1 -r XAA --cdn cn
+```
+
+Only `--cdn auto` asks [Samsung's gateway](https://neofusgate.samsung.com.cn/api/ipaddr) to choose a server based on your public IP. It sends no device identifiers or firmware details. If the lookup fails or takes longer than four seconds, the CLI uses Global.
+
+If Auto selects mainland China but download setup fails, the CLI retries once on Global with a fresh session and the same firmware version, if already known. Downloads never switch servers mid-transfer.
+
+The [web and Android apps](web/README.md#download-server) offer the same choices under **Samsung Server → Download server** when the installed bridge supports regional servers.
+
 ## Web App
 
 Use `samloader` directly in your browser at **[https://topjohnwu.github.io/samloader-rs/](https://topjohnwu.github.io/samloader-rs/)** without installing anything locally, or install it as a PWA for offline use. Powered by WebAssembly, it supports local flashing via WebUSB or Web Serial (`vcom`), and pairing it with a Tampermonkey userscript unlocks Samsung FUS firmware lookup, downloads, and **Download & Flash**.
