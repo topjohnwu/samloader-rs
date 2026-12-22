@@ -379,13 +379,14 @@ impl<C: HttpClient> DownloadSession<C> {
             })
             .await?;
 
-        // A non-zero byte range MUST receive 206 Partial Content; accepting 200 OK
-        // here would silently decrypt from byte 0 at the wrong offset.
-        if start.is_some_and(|s| s > 0) && resp.status() != 206 {
+        let resp = ensure_success(resp)?;
+        if self.client.route.is_some() {
+            validate_download_response(&resp, start, end, self.info.size)?;
+        } else if start.is_some_and(|s| s > 0) && resp.status() != 206 {
+            // Older relays may not expose Content-Range, but must honor offsets.
             return Err(HttpError::Status(resp.status()));
         }
-
-        ensure_success(resp)
+        Ok(resp)
     }
 
     /// Re-establish an expired session, rewriting the shared `nonce`/`auth`.
@@ -412,13 +413,51 @@ impl<C: HttpClient> DownloadSession<C> {
     }
 }
 
+// Check the encrypted offsets before passing any bytes to the decryptor. A CDN
+// can return a cached 206 for the wrong slice, even for a request without Range.
+fn validate_download_response(
+    resp: &impl HttpResponse,
+    start: Option<u64>,
+    end: Option<u64>,
+    size: u64,
+) -> std::result::Result<(), HttpError> {
+    if start.is_none() && end.is_none() {
+        return match resp.status() {
+            200 => Ok(()),
+            status => Err(HttpError::Status(status)),
+        };
+    }
+    let first = start.unwrap_or(0);
+    let last = end.unwrap_or(size - 1);
+    let header = resp.header("Content-Range");
+    if resp.status() != 206 || header.and_then(parse_content_range) != Some((first, last, size)) {
+        return Err(HttpError::InvalidContentRange(format!(
+            "expected HTTP 206 bytes {first}-{last}/{size}, got HTTP {} {}",
+            resp.status(),
+            header.unwrap_or("without Content-Range")
+        )));
+    }
+    Ok(())
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (unit, range) = value.trim().split_once(' ')?;
+    // HTTP byte positions are unsigned decimal digits; u64::from_str also accepts '+'.
+    if !unit.eq_ignore_ascii_case("bytes") || range.contains('+') {
+        return None;
+    }
+    let (bounds, size) = range.trim_start().split_once('/')?;
+    let (first, last) = bounds.split_once('-')?;
+    Some((first.parse().ok()?, last.parse().ok()?, size.parse().ok()?))
+}
+
 fn http_error_to_io(err: HttpError) -> io::Error {
     let kind = match &err {
         HttpError::Status(404) => io::ErrorKind::NotFound,
         HttpError::Status(403) => io::ErrorKind::PermissionDenied,
         HttpError::Status(400 | 416) => io::ErrorKind::InvalidInput,
         HttpError::Status(401 | 408 | 429 | 500..=599) => io::ErrorKind::Other,
-        HttpError::Status(_) => io::ErrorKind::InvalidData,
+        HttpError::Status(_) | HttpError::InvalidContentRange(_) => io::ErrorKind::InvalidData,
         HttpError::Backend(_) => io::ErrorKind::Other,
     };
     io::Error::new(kind, err)
@@ -589,9 +628,10 @@ mod tests {
                 return Box::pin(async move { Ok(MockResponse::ok_bytes(xml)) });
             }
             assert!(req.url.starts_with(download), "{}", req.url);
-            let (s, e) = parse_http_range(req.header("Range"), data.len());
-            let slice = data[s..e].to_vec();
-            Box::pin(async move { Ok(MockResponse::partial_bytes(slice)) })
+            // Simulate a cache replaying the tail probe for subsequent reads.
+            let response = MockResponse::partial_bytes(data[enc_len - 16..].to_vec())
+                .with_header("Content-Range", "bytes 32-47/48");
+            Box::pin(async move { Ok(response) })
         });
 
         block_on(async {
@@ -626,6 +666,14 @@ mod tests {
             );
             assert_eq!(session.info().encrypted_size(), enc_len as u64);
             assert_eq!(session.size(), 43);
+            if route.is_some() {
+                for err in [
+                    session.fetch_range(0..8).await.err().unwrap(),
+                    session.fetch().await.err().unwrap(),
+                ] {
+                    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                }
+            }
 
             // Verify nonce rotation occurred between GenerateNonce -> BinaryInform -> BinaryInitForMass
             let auths = seen_auth.lock().unwrap();
@@ -926,6 +974,33 @@ mod tests {
                 assert!(matches!(inner, HttpError::Status(s) if *s == status));
             }
         });
+    }
+
+    #[test]
+    fn test_download_response_ranges() {
+        let full = MockResponse::ok_bytes(Vec::new());
+        validate_download_response(&full, None, None, 48).unwrap();
+        let tail =
+            MockResponse::partial_bytes(Vec::new()).with_header("Content-Range", "Bytes 32-47/48");
+        validate_download_response(&tail, Some(32), None, 48).unwrap();
+
+        for (status, header) in [
+            (200, Some("bytes 0-15/48")),
+            (206, None),
+            (206, Some("bytes 1-15/48")),
+            (206, Some("bytes 0-31/48")),
+            (206, Some("bytes 0-15/64")),
+            (206, Some("bytes +0-15/48")),
+        ] {
+            let mut resp = MockResponse::with_status(status, Vec::new());
+            if let Some(value) = header {
+                resp = resp.with_header("Content-Range", value);
+            }
+            assert!(matches!(
+                validate_download_response(&resp, None, Some(15), 48),
+                Err(HttpError::InvalidContentRange(_))
+            ));
+        }
     }
 
     #[test]
