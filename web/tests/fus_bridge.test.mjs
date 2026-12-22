@@ -101,11 +101,7 @@ describe("samloader-fus-bridge.user.js security & discovery", () => {
       userScriptSource.matchAll(/^\/\/\s*@match\s+(\S+)/gm),
       (m) => m[1]
     );
-    assert.deepEqual(metaMatches, [
-      "https://topjohnwu.github.io/samloader-rs/*",
-      "http://localhost/*",
-      "http://127.0.0.1/*",
-    ]);
+    assert.deepEqual(metaMatches, ["https://topjohnwu.github.io/samloader-rs/*"]);
 
     assert.throws(
       () => bridge.request({ method: "DELETE", url: "https://neofussvr.sslcs.cdngc.net/x" }),

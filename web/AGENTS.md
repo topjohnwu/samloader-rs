@@ -12,7 +12,7 @@
   ```bash
   cargo clippy -p samloader-web --target wasm32-unknown-unknown -- -D warnings
   ```
-- Keep `web/site/samloader-fus-bridge.user.js` targeting **Tampermonkey** (`@sandbox raw`, `GM.xmlHttpRequest`, `unsafeWindow`).
+- Keep `web/site/samloader-fus-bridge.user.js` targeting **Tampermonkey** (`@sandbox raw`, `GM.xmlHttpRequest`, `unsafeWindow`) and keep `@match` restricted strictly to `https://topjohnwu.github.io/samloader-rs/*` (do not add `localhost` or `127.0.0.1` to the published script).
 
 ## JavaScript Syntax, Unit Tests & Benchmarks
 
@@ -30,6 +30,19 @@
   ```bash
   node web/tests/bench_bridge.mjs
   ```
+
+## Testing Locally With Tampermonkey
+
+Because `samloader-fus-bridge.user.js` only declares `@match https://topjohnwu.github.io/samloader-rs/*`, serving `web/site/` locally (e.g., `python3 -m http.server -d web/site 8000`) will not connect the userscript by default:
+
+1. Install or update the script from `http://localhost:8000/samloader-fus-bridge.user.js` (or the live GitHub Pages URL).
+2. In Tampermonkey's dashboard, open **samloader-rs FUS Bridge** → **Settings** → **Includes/Excludes** → **User matches** → **Add...** and add `http://localhost/*` (and/or `http://127.0.0.1/*`).
+   - Standard `@match` patterns without a port match any port on that host.
+   - **User matches** persist across normal script updates, but Tampermonkey's **Reinstall** resets per-script settings, so re-add `http://localhost/*` after reinstalling.
+
+When automating Tampermonkey setup through MCP browser tools:
+- **Chrome (`chrome-devtools` MCP):** Open `chrome-extension://dhdgffkkebhmkfjojejmpbldmpobfkfo/options.html#nav=dashboard` (or the `ask.html` install tab) directly and interact via `take_snapshot`, `click`, and `handle_dialog` (accepting the `Enter new rule` prompt with `http://localhost/*`).
+- **Firefox (`firefox` MCP):** Standard `select_page` / DOM tools reject `moz-extension://` browsing contexts. With `@mozilla/firefox-mcp-moz` (`--tool-preset mozilla` and `--env MOZ_REMOTE_ALLOW_SYSTEM_ACCESS=1`), look up Tampermonkey's UUID via `list_extensions` and use `send_bidi_command` (`browsingContext.getTree`, `browsingContext.create`, `browsingContext.navigate`, `script.callFunction`) to drive `moz-extension://<uuid>/ask.html` and `options.html#nav=dashboard` (stub `window.prompt` around clicking **User matches → Add...**).
 
 ## Local CORS Relay Proxy (Browser Testing Without Tampermonkey)
 

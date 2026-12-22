@@ -7,8 +7,6 @@
 // @updateURL    https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
 // @downloadURL  https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
 // @match        https://topjohnwu.github.io/samloader-rs/*
-// @match        http://localhost/*
-// @match        http://127.0.0.1/*
 // @sandbox      raw
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
