@@ -2111,6 +2111,20 @@ textarea {
   max-width: 150px;
 }
 
+.server-field-cdn {
+  flex: 1 1 160px;
+  max-width: 210px;
+}
+
+.server-cdn-note {
+  font-size: 0.8125rem;
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.server-cdn-note.is-warning {
+  color: var(--status-warning);
+}
+
 .server-lookup-actions {
   display: flex;
   align-items: center;
@@ -2732,7 +2746,8 @@ textarea {
     margin: 6px 0 0;
   }
 
-  .server-field-region {
+  .server-field-region,
+  .server-field-cdn {
     max-width: none;
   }
 

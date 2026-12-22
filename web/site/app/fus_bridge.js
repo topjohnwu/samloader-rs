@@ -117,6 +117,7 @@ function readBridgeStatus(bridge) {
   if (builtin) {
     status.builtin = true;
   }
+  if (bridge.regionalFus === true) status.regionalFus = true;
   return status;
 }
 
@@ -183,8 +184,15 @@ export function onFusBridgeReady(callback) {
 
 // --- GM.xmlHttpRequest Transport (Main Thread) ---
 
+const GLOBAL_CDN = "cloud-neofussvr.samsungmobile.com";
+const CHINA_CDN = "cloud-cnfussvr.sslcs.cdngc.net";
+
 function isCloudBinaryUrl(url) {
-  return typeof url === "string" && url.startsWith("http://cloud-neofussvr.samsungmobile.com/");
+  return typeof url === "string" && (
+    url.startsWith(`https://${GLOBAL_CDN}/`) ||
+    url.startsWith(`https://${CHINA_CDN}/`) ||
+    url.startsWith(`http://${GLOBAL_CDN}/`)
+  );
 }
 
 function parseBoundedRangeLength(reqHeaders) {

@@ -303,6 +303,14 @@
                 <label for="server-region" class="field-title">Region / CSC</label>
                 <input type="text" id="server-region" class="text-input-sm" maxlength="3" placeholder="e.g. XAA" autocomplete="off" autocapitalize="characters" spellcheck="false">
               </div>
+              <div class="field-group server-field-cdn">
+                <label for="server-cdn" class="field-title">Download server</label>
+                <select id="server-cdn" class="select-input select-input-action" aria-describedby="server-cdn-note" disabled>
+                  <option value="global">Global</option>
+                  <option value="cn">Mainland China</option>
+                  <option value="auto">Auto (by IP)</option>
+                </select>
+              </div>
               <div class="server-lookup-actions">
                 <button type="button" id="btn-detect-server-device" class="btn btn-outline" title="Fill Model and Region from connected Download Mode device" hidden>
                   <svg class="btn-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
@@ -314,6 +322,7 @@
                 <button type="submit" id="btn-check-versions" class="btn btn-primary" disabled>Check Versions</button>
               </div>
             </div>
+            <span id="server-cdn-note" class="server-cdn-note" role="status" hidden></span>
             <div class="server-lookup-subrow">
               <button type="button" id="btn-toggle-custom-version" class="text-action-link">Enter custom version manually</button>
               <span id="server-lookup-error" class="server-inline-error" role="alert" hidden></span>

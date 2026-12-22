@@ -14,7 +14,7 @@
 
 // Samsung FUS bridge status, firmware lookup, ZIP inspection, and archive component selection.
 
-import { fusFetchHistory, fusInspectFirmware } from "./bridge.js";
+import { fusFetchHistory, fusInspectFirmware, fusResolveServer } from "./bridge.js";
 import { formatBytes } from "./format.js";
 import {
   EXPECTED_BRIDGE_VERSION,
@@ -24,7 +24,7 @@ import {
   onFusBridgeReady,
 } from "./fus_bridge.js";
 import { appendLog, reportError } from "./logger.js";
-import { notifyStateChange, state } from "./state.js";
+import { getDerivedState, notifyStateChange, state } from "./state.js";
 
 let inspectGen = 0;
 let bridgeCheckInFlight = false;
@@ -45,6 +45,7 @@ function applyBridgeStatus(status) {
     version,
     outdated,
     builtin,
+    regionalFus: connected && status.regionalFus === true,
   };
 
   const changed =
@@ -52,7 +53,8 @@ function applyBridgeStatus(status) {
     prev.connected !== next.connected ||
     prev.version !== next.version ||
     prev.outdated !== next.outdated ||
-    prev.builtin !== next.builtin;
+    prev.builtin !== next.builtin ||
+    prev.regionalFus !== next.regionalFus;
 
   state.fusBridge = next;
   if (changed) {
@@ -163,6 +165,13 @@ export function setServerOutputMode(mode) {
 }
 
 // --- Version Lookup & Inspection ---
+function resolveServer(transport) {
+  return fusResolveServer(getDerivedState().serverCdn, transport, () => {
+    state.serverLookupFallback = true;
+    notifyStateChange();
+  });
+}
+
 export function clearInspectedArchive() {
   inspectGen++;
   state.serverInspect = null;
@@ -171,8 +180,18 @@ export function clearInspectedArchive() {
 }
 
 export function clearServerHistory() {
+  state.serverLookupFallback = false;
   state.serverHistory = null;
   notifyStateChange();
+}
+
+export function setServerCdn(cdn) {
+  if (state.isBusy || state.serverQuerying || state.serverCdn === cdn) return;
+  if (!["global", "cn", "auto"].includes(cdn)) return;
+  state.serverCdn = cdn;
+  state.serverLookupError = "";
+  clearServerHistory();
+  clearInspectedArchive();
 }
 
 export async function checkFirmwareVersions(model, region) {
@@ -181,7 +200,7 @@ export async function checkFirmwareVersions(model, region) {
   if (!model || !region) return;
 
   state.serverLookupError = "";
-  state.serverHistory = null;
+  clearServerHistory();
   clearInspectedArchive();
 
   state.serverQuerying = true;
@@ -191,8 +210,9 @@ export async function checkFirmwareVersions(model, region) {
 
   try {
     const transport = await getMainThreadFusTransport();
-    const history = await fusFetchHistory(model, region, transport);
-    state.serverHistory = { ...history, model, region };
+    const server = await resolveServer(transport);
+    const history = await fusFetchHistory(model, region, transport, server);
+    state.serverHistory = { ...history, model, region, server };
     state.serverCustomVersionOpen = !history.latest;
 
     const count =
@@ -224,6 +244,7 @@ export async function inspectFirmwareVersion(model, region, version) {
   if (!state.fusBridge.connected) return;
 
   const myGen = ++inspectGen;
+  if (!state.serverHistory) state.serverLookupFallback = false;
   state.serverLookupError = "";
   state.serverInspect = null;
   state.archiveRows = [];
@@ -235,7 +256,8 @@ export async function inspectFirmwareVersion(model, region, version) {
 
   try {
     const transport = await getMainThreadFusTransport();
-    const info = await fusInspectFirmware(model, region, version, transport);
+    const server = state.serverHistory?.server ?? (await resolveServer(transport));
+    const info = await fusInspectFirmware(model, region, version, transport, server);
     if (myGen !== inspectGen) return;
 
     state.serverInspect = {

@@ -376,6 +376,21 @@ async function executeServerOperation(logTitle, targetKind, ui, bodyFn) {
   }
 }
 
+function downloadParams({ model, region, version, info }, mode, entries) {
+  return {
+    model,
+    region,
+    version,
+    server: info.server,
+    expectedFingerprint: info.fingerprintHex,
+    mode,
+    entryNames: mode === "entries" ? entries.map((e) => e.name) : undefined,
+    concurrency: getDerivedState(state).serverConcurrency,
+    buffered: !state.fusBridge.builtin,
+    force: false,
+  };
+}
+
 async function performDownload({
   target,
   params,
@@ -424,7 +439,8 @@ export async function executeDownloadOnly({
   if (!state.fusBridge.connected) return;
   if (!state.serverInspect) return;
 
-  const { model, region, version, info } = state.serverInspect;
+  const inspection = state.serverInspect;
+  const { model, region, version, info } = inspection;
   const mode = state.serverOutputMode === "zip" ? "zip" : "entries";
 
   if (mode === "entries" && selectedEntries.length === 0) return;
@@ -442,7 +458,7 @@ export async function executeDownloadOnly({
         if (!dirHandle) return false;
         target = { kind: "directory", dirHandle };
       } else {
-        target = createOpfsTarget(`${info.fingerprintHex}:${mode}`, { model, region, version, info });
+        target = createOpfsTarget(`${info.fingerprintHex}:${mode}`, inspection);
       }
       state.lastDownloaded = null;
       return target;
@@ -455,16 +471,7 @@ export async function executeDownloadOnly({
         async () => {
           const result = await performDownload({
             target,
-            params: {
-              model,
-              region,
-              version,
-              mode,
-              entryNames: mode === "entries" ? selectedEntries.map((e) => e.name) : undefined,
-              concurrency: getDerivedState(state).serverConcurrency,
-              buffered: !state.fusBridge.builtin,
-              force: false,
-            },
+            params: downloadParams(inspection, mode, selectedEntries),
             files: mode === "entries" ? selectedEntries : [],
             requiredBytes,
             statusText:
@@ -572,7 +579,8 @@ export async function executeDownloadAndFlash({
   }
   const skipWipeConfirmAlreadyAsked = wipeReasons.length > 0;
 
-  const { model, region, version, info } = state.serverInspect;
+  const inspection = state.serverInspect;
+  const { model, region, version, info } = inspection;
   const buildKey = `${info.fingerprintHex}:entries`;
   const requiredBytes = odinEntries.reduce((sum, e) => sum + (e.uncompressedSize || 0), 0);
   state.lastDownloaded = null;
@@ -591,17 +599,8 @@ export async function executeDownloadAndFlash({
           );
         } else {
           const result = await performDownload({
-            target: createOpfsTarget(buildKey, { model, region, version, info }),
-            params: {
-              model,
-              region,
-              version,
-              mode: "entries",
-              entryNames: odinEntries.map((e) => e.name),
-              concurrency: getDerivedState(state).serverConcurrency,
-              buffered: !state.fusBridge.builtin,
-              force: false,
-            },
+            target: createOpfsTarget(buildKey, inspection),
+            params: downloadParams(inspection, "entries", odinEntries),
             files: odinEntries,
             requiredBytes,
             statusText: "Preparing OPFS cache & connecting to Samsung FUS...",

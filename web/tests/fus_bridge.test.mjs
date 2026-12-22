@@ -21,6 +21,11 @@ import vm from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const USER_SCRIPT_PATH = path.resolve(__dirname, "../site/samloader-fus-bridge.user.js");
+const DOWNLOAD_PATH = "/NF_SmartDownloadBinaryForMass.do";
+const GLOBAL_CDN = "cloud-neofussvr.samsungmobile.com";
+const CHINA_CDN = "cloud-cnfussvr.sslcs.cdngc.net";
+const GLOBAL_HTTPS_DOWNLOAD = `https://${GLOBAL_CDN}${DOWNLOAD_PATH}`;
+const CHINA_HTTPS_DOWNLOAD = `https://${CHINA_CDN}${DOWNLOAD_PATH}`;
 
 const unhandled = [];
 process.on("unhandledRejection", (err) => unhandled.push(err));
@@ -77,9 +82,10 @@ before(async () => {
     connected: true,
     version: EXPECTED_BRIDGE_VERSION,
     outdated: false,
+    regionalFus: true,
   });
   assert.deepEqual(readyEvents, [
-    { connected: true, version: EXPECTED_BRIDGE_VERSION, outdated: false },
+    { connected: true, version: EXPECTED_BRIDGE_VERSION, outdated: false, regionalFus: true },
   ]);
 });
 
@@ -127,6 +133,43 @@ describe("samloader-fus-bridge.user.js security & discovery", () => {
       () => bridge.request({ method: "GET", url: "https://neofussvr.sslcs.cdngc.net:8443/x" }),
       /Blocked request/
     );
+  });
+
+  test("allows only the regional endpoints and upgrades cached HTTP downloads", () => {
+    const bridge = globalThis.window.__samloaderFusBridge;
+    const request = (url, method = "GET") => bridge.request({ url, method });
+    const gateway = "https://neofusgate.samsung.com.cn/api/ipaddr";
+    const control = "https://cnfussvr.sslcs.cdngc.net/SmartHistory.do";
+    const china = `${CHINA_HTTPS_DOWNLOAD}?file=test`;
+    let seen;
+    gmHandler = (details) => {
+      seen = details;
+      return { abort() {} };
+    };
+    bridge.request({ url: gateway, cookie: "session=test", headers: { cOoKiE: "session=test" } });
+    assert.equal(seen.anonymous, true);
+    assert.equal(seen.redirect, "manual");
+    assert.equal(seen.cookie, undefined);
+    assert.equal(seen.headers.cOoKiE, undefined);
+    request(control, "POST");
+    assert.equal(seen.url, control);
+    request(`http://${GLOBAL_CDN}${DOWNLOAD_PATH}?file=test`);
+    assert.equal(seen.url, `${GLOBAL_HTTPS_DOWNLOAD}?file=test`);
+    request(china);
+    assert.equal(seen.url, china);
+    for (const [url, method] of [
+      [gateway, "POST"],
+      [`${gateway}?data=1`],
+      [`${gateway}/other`],
+      [control],
+      ["https://cnfussvr.sslcs.cdngc.net/other", "POST"],
+      [china, "POST"],
+      [`http://${CHINA_CDN}${DOWNLOAD_PATH}`],
+      [`https://${CHINA_CDN}:8443${DOWNLOAD_PATH}`],
+      [`https://${CHINA_CDN}.example.org${DOWNLOAD_PATH}`],
+    ]) {
+      assert.throws(() => request(url, method), /Blocked request/);
+    }
   });
 
   test("strips user/password fields before invoking GM.xmlHttpRequest", () => {
@@ -262,7 +305,7 @@ describe("direct main-thread transport", () => {
 
     const h = direct(
       "GET",
-      "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=cd",
+      `${GLOBAL_HTTPS_DOWNLOAD}?file=cd`,
       [["Range", "bytes=0-1023"]],
       null
     );
@@ -321,7 +364,7 @@ describe("worker MessagePort credit-based pull relay (builtin stream mode)", () 
 
       const h = worker(
         "GET",
-        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=fast",
+        `${CHINA_HTTPS_DOWNLOAD}?file=fast`,
         [["Range", "bytes=0-25165823"]],
         null
       );
@@ -593,7 +636,7 @@ describe("Tampermonkey buffered arraybuffer transport", () => {
 
       const h1 = worker(
         "GET",
-        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=buf",
+        `${CHINA_HTTPS_DOWNLOAD}?file=buf`,
         [["Range", `bytes=0-${expectedLen - 1}`]],
         null
       );
@@ -626,7 +669,7 @@ describe("Tampermonkey buffered arraybuffer transport", () => {
       };
       const h2 = worker(
         "GET",
-        "http://cloud-neofussvr.samsungmobile.com/NF_SmartDownloadBinaryForMass.do?file=unbounded",
+        `${GLOBAL_HTTPS_DOWNLOAD}?file=unbounded`,
         [],
         null
       );

@@ -79,12 +79,15 @@ export const state = {
     version: null,
     outdated: false,
     builtin: false,
+    regionalFus: false,
   },
   serverQuerying: false,
   serverQueryPhase: null, // null | "history" | "inspect"
   serverLookupError: "",
   serverModel: "",
   serverRegion: "",
+  serverCdn: "global",
+  serverLookupFallback: false,
   serverCustomVersion: "",
   serverCustomVersionOpen: false,
   serverHistory: null,
@@ -228,6 +231,8 @@ export function getDerivedState(s = state) {
     }
   }
 
+  // A cached preference must never opt an older bridge into unsupported origins.
+  const serverCdn = s.fusBridge.connected && s.fusBridge.regionalFus ? s.serverCdn : undefined;
   const maxServerConcurrency = s.fusBridge?.connected && s.fusBridge?.builtin ? 8 : 4;
   const serverConcurrency =
     Number.isInteger(s.serverConcurrency) && s.serverConcurrency >= 1
@@ -252,6 +257,7 @@ export function getDerivedState(s = state) {
     hasDownloadDevice,
     hasNormalDevice,
     bridgeReady,
+    serverCdn,
     maxServerConcurrency,
     serverConcurrency,
     serverBusy,
