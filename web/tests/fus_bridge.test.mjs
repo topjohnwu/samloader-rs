@@ -94,10 +94,18 @@ describe("samloader-fus-bridge.user.js security & discovery", () => {
     assert.ok(bridge);
     assert.equal(Object.isFrozen(bridge), true);
     assert.equal(bridge.version, EXPECTED_BRIDGE_VERSION);
-    const metaVersion = fs
-      .readFileSync(USER_SCRIPT_PATH, "utf8")
-      .match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
+    const userScriptSource = fs.readFileSync(USER_SCRIPT_PATH, "utf8");
+    const metaVersion = userScriptSource.match(/^\/\/\s*@version\s+(\S+)/m)?.[1];
     assert.equal(metaVersion, EXPECTED_BRIDGE_VERSION);
+    const metaMatches = Array.from(
+      userScriptSource.matchAll(/^\/\/\s*@match\s+(\S+)/gm),
+      (m) => m[1]
+    );
+    assert.deepEqual(metaMatches, [
+      "https://topjohnwu.github.io/samloader-rs/*",
+      "http://localhost/*",
+      "http://127.0.0.1/*",
+    ]);
 
     assert.throws(
       () => bridge.request({ method: "DELETE", url: "https://neofussvr.sslcs.cdngc.net/x" }),

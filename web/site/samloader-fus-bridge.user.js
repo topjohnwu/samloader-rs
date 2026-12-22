@@ -1,12 +1,14 @@
 // ==UserScript==
 // @name         samloader-rs FUS Bridge
 // @namespace    https://github.com/topjohnwu/samloader-rs
-// @version      1.0.1
+// @version      1.0.2
 // @description  Bridges Samsung FUS requests for the samloader-rs web app (Tampermonkey)
 // @author       topjohnwu
 // @updateURL    https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
 // @downloadURL  https://topjohnwu.github.io/samloader-rs/samloader-fus-bridge.user.js
-// @match        *://*/*
+// @match        https://topjohnwu.github.io/samloader-rs/*
+// @match        http://localhost/*
+// @match        http://127.0.0.1/*
 // @sandbox      raw
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
@@ -83,7 +85,7 @@
   }
 
   const bridge = Object.freeze({
-    version: "1.0.1",
+    version: "1.0.2",
     responseTypeStream:
       typeof GM.xmlHttpRequest.RESPONSE_TYPE_STREAM === "string"
         ? GM.xmlHttpRequest.RESPONSE_TYPE_STREAM
