@@ -23,6 +23,7 @@ pub(crate) mod flash;
 pub(crate) mod md5;
 pub(crate) mod pit;
 pub(crate) mod reboot;
+mod route;
 
 /// An error that has already been reported to the user, so that only the
 /// exit status remains to be set.

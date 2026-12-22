@@ -15,6 +15,7 @@
 mod part;
 mod progress;
 
+use super::route::{self, CLIENT_INIT_ERR, HISTORY_ERR};
 use crate::cli::DownloadArgs;
 use part::{PartFile, PartObserver, part_path_for};
 use progress::{CliObserver, FileLabel, TransferProgress};
@@ -324,14 +325,20 @@ async fn download_archive(
 
 /// Downloads and decrypts (and by default extracts) a firmware from Samsung's update servers.
 pub(crate) async fn run(args: DownloadArgs, verbose: bool) -> Result<(), Box<dyn Error>> {
-    let client = FusClient::new().map_err(|e| format!("Failed to initialize FUS client: {e}"))?;
+    let route = route::resolve(args.fus.cdn);
+    if verbose {
+        eprintln!("FUS route: {route:?}");
+    }
+    let client = FusClient::new()
+        .map_err(|e| format!("{CLIENT_INIT_ERR}: {e}"))?
+        .with_route(route);
     let version = match &args.version {
         Some(v) => v.clone(),
         None => {
             let version_info = client
                 .fetch_history(&args.fus.model, &args.fus.region)
                 .await
-                .map_err(|e| format!("Failed to fetch version info: {e}"))?;
+                .map_err(|e| format!("{HISTORY_ERR}: {e}"))?;
             version_info.latest
         }
     };
