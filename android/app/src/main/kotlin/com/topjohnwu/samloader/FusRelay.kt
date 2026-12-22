@@ -67,7 +67,7 @@ class FusRelay {
     require(upperMethod == "GET" || upperMethod == "POST") {
       "Unsupported HTTP method: $upperMethod"
     }
-    val (validatedUrl, host) = validateAllowedUrl(rawUrl)
+    val (validatedUrl, host) = validateAllowedUrl(rawUrl, upperMethod)
     val reqId = UUID.randomUUID().toString()
     val bodyBytes = body?.toByteArray(Charsets.UTF_8)
     requests[reqId] = RequestState(
@@ -153,14 +153,17 @@ class FusRelay {
       for ((k, v) in req.headers) {
         val kl = k.lowercase()
         if (kl == "host" || kl == "content-length") continue
-        if (kl == "cookie") hasCookie = true
+        if (kl == "cookie") {
+          if (req.host == GATEWAY_HOST) continue
+          hasCookie = true
+        }
         if (kl == "accept-encoding") hasAcceptEncoding = true
         conn.addRequestProperty(k, v)
       }
       if (!hasAcceptEncoding) {
         conn.setRequestProperty("Accept-Encoding", "identity")
       }
-      if (!hasCookie) {
+      if (!hasCookie && req.host != GATEWAY_HOST) {
         val hostCookies = cookieJar[req.host]
         if (!hostCookies.isNullOrEmpty()) {
           val cookieHeader = hostCookies.entries.joinToString("; ") { "${it.key}=${it.value}" }
@@ -189,7 +192,7 @@ class FusRelay {
           val isSetCookie = name.equals("Set-Cookie", ignoreCase = true)
           for (value in values) {
             if (value == null) continue
-            if (isSetCookie) {
+            if (isSetCookie && req.host != GATEWAY_HOST) {
               storeCookie(req.host, value)
             }
             headersJson.put(JSONArray().put(name).put(value))
@@ -295,24 +298,31 @@ class FusRelay {
     )
   }
 
-  private fun validateAllowedUrl(rawUrl: String): Pair<String, String> {
+  private fun validateAllowedUrl(rawUrl: String, method: String): Pair<String, String> {
     require(rawUrl.isNotBlank()) { "Missing request URL" }
     val uri = try {
       URI(rawUrl)
     } catch (_: Throwable) {
       throw IllegalArgumentException("Invalid URL: $rawUrl")
     }
-    if (!uri.rawUserInfo.isNullOrEmpty()) {
+    if (uri.rawUserInfo != null) {
       throw IllegalArgumentException("URL credentials are not allowed")
     }
     val scheme = uri.scheme?.lowercase() ?: ""
     val host = uri.host?.lowercase() ?: ""
     val port = uri.port
-    val allowed = when {
-      scheme == "https" && (port == -1 || port == 443) &&
-        (host == "neofussvr.sslcs.cdngc.net" || host == "fota-cloud-dn.ospserver.net") -> true
-      scheme == "http" && (port == -1 || port == 80) &&
-        host == "cloud-neofussvr.samsungmobile.com" -> true
+    val download = method == "GET" && uri.rawPath == "/NF_SmartDownloadBinaryForMass.do"
+    // Upgrade requests from a cached older web app without permitting cleartext traffic.
+    if (download && host == GLOBAL_CDN && scheme == "http" && (port == -1 || port == 80)) {
+      val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+      return "https://$host${uri.rawPath}$query" to host
+    }
+    val allowed = scheme == "https" && (port == -1 || port == 443) && when (host) {
+      "neofussvr.sslcs.cdngc.net", "fota-cloud-dn.ospserver.net" -> true
+      "cnfussvr.sslcs.cdngc.net" -> method == "POST" && uri.rawPath in CHINA_CONTROL_PATHS
+      GLOBAL_CDN, "cloud-cnfussvr.sslcs.cdngc.net" -> download
+      GATEWAY_HOST -> method == "GET" && uri.rawPath == "/api/ipaddr" &&
+        uri.rawQuery == null && uri.rawFragment == null
       else -> false
     }
     if (!allowed) {
@@ -322,6 +332,14 @@ class FusRelay {
   }
 
   companion object {
+    private const val GLOBAL_CDN = "cloud-neofussvr.samsungmobile.com"
+    private const val GATEWAY_HOST = "neofusgate.samsung.com.cn"
+    private val CHINA_CONTROL_PATHS = setOf(
+      "/SmartHistory.do",
+      "/NF_SmartDownloadGenerateNonce.do",
+      "/NF_SmartDownloadBinaryInform.do",
+      "/NF_SmartDownloadBinaryInitForMass.do",
+    )
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
   }

@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
-    <!-- Samsung FUS binary endpoint + loopback hosts for debug adb reverse testing -->
+    <!-- Loopback hosts for debug adb reverse testing -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">cloud-neofussvr.samsungmobile.com</domain>
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
     </domain-config>
