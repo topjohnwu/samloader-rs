@@ -410,6 +410,13 @@ textarea {
   outline-offset: -2px;
 }
 
+.header-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .header-icon-link {
   display: inline-flex;
   align-items: center;
@@ -2529,14 +2536,14 @@ textarea {
 }
 
 /* Mobile Responsive Layout */
-@media (max-width: 820px) {
+@media (max-width: 920px) {
   .header-brand {
     flex: 1 1 auto;
     min-width: 0;
     order: 1;
   }
 
-  .header-icon-link {
+  .header-links {
     order: 2;
     margin-left: auto;
   }
@@ -2783,6 +2790,10 @@ textarea {
   }
 
   .header-controls {
+    gap: 6px;
+  }
+
+  .header-links {
     gap: 6px;
   }
 
