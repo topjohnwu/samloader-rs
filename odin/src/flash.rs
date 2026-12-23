@@ -325,6 +325,13 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> FlashRe
     }
 }
 
+/// Ends the session after a failure between transfers, so that the next run can
+/// handshake again, and returns that failure. Ending the session is best-effort.
+async fn abort(session: OdinSession, error: FlashError) -> FlashError {
+    let _ = session.finish(RebootMode::None).await;
+    error
+}
+
 /// How an image is matched to a PIT entry during execution.
 #[derive(Debug, PartialEq)]
 enum Target {
@@ -532,6 +539,9 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
     /// With a local PIT, the flash is first resolved against it to catch
     /// errors before the PIT is flashed. Nothing is written to the device, not
     /// even the CSC, before the flash has been resolved.
+    ///
+    /// If resolving or the super partition size check fails, the session is
+    /// ended without rebooting before the error is returned.
     pub async fn execute(mut self, mut session: OdinSession) -> Result<(), FlashError> {
         if self.is_empty() {
             self.prepare_device(&mut session).await?;
@@ -545,7 +555,9 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
         let local_pit = self.pit.take();
         if let Some(pit_bytes) = &local_pit {
             let pit_data = PitData::from_bytes(pit_bytes).map_err(FlashError::PitUnpackFailed)?;
-            self.resolve(&pit_data, false).await?;
+            if let Err(e) = self.resolve(&pit_data, false).await {
+                return Err(abort(session, e).await);
+            }
             self.prepare_device(&mut session).await?;
 
             progress::on_event(FlashEvent::PitFlashStart);
@@ -555,8 +567,14 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
 
         progress::on_event(FlashEvent::PitDownloadStart);
         let pit_buffer = session.receive_pit_info().await?;
-        let device_pit = PitData::from_bytes(&pit_buffer).map_err(FlashError::PitUnpackFailed)?;
-        let plan = self.resolve(&device_pit, true).await?;
+        let device_pit = match PitData::from_bytes(&pit_buffer) {
+            Ok(pit_data) => pit_data,
+            Err(e) => return Err(abort(session, FlashError::PitUnpackFailed(e)).await),
+        };
+        let plan = match self.resolve(&device_pit, true).await {
+            Ok(plan) => plan,
+            Err(e) => return Err(abort(session, e).await),
+        };
         if local_pit.is_none() {
             self.prepare_device(&mut session).await?;
         }
@@ -799,10 +817,9 @@ impl<P: AsyncRead + AsyncSeek + Unpin, I: AsyncRead + AsyncSeek + Unpin> Prepare
                 0
             };
             progress::on_event(FlashEvent::SuperSizeCheckStart);
-            session
-                .check_super_size(check_size)
-                .await
-                .map_err(FlashError::SuperSizeCheckFailed)?;
+            if let Err(e) = session.check_super_size(check_size).await {
+                return Err(abort(session, FlashError::SuperSizeCheckFailed(e)).await);
+            }
         }
 
         for (planned, index) in plan.payloads.into_iter().zip(plan.image_indices) {

@@ -1109,7 +1109,71 @@ fn test_execute_operation_order() {
     // Resolving fails: neither the sales code is set nor the device erased
     let (res, logged) = run(None, true, &["nonexistent"]);
     assert!(matches!(res, Err(FlashError::SkipTargetNotFound(t)) if t == "nonexistent"));
-    assert_eq!(logged, [MockEvent::PitDump]);
+    assert_eq!(logged, [MockEvent::PitDump, MockEvent::EndSession]);
+}
+
+#[test]
+fn test_execute_ends_session_when_resolving_fails() {
+    let run = |pit: Option<&[u8]>, target: PartitionTarget| {
+        futures::executor::block_on(async {
+            let backend = MockBackend::new();
+            let events = backend.event_log();
+            let session = mock_session(backend).await;
+
+            // The device must stay in Download Mode even if a reboot was requested
+            let mut request = FlashRequest::new().reboot_mode(RebootMode::Normal);
+            if let Some(pit) = pit {
+                request = request.pit(pit);
+            }
+            let res = request
+                .partitions([(target, "nonexistent.img", Cursor::new(&b"IMAGE"[..]))])
+                .run(session)
+                .await;
+            let logged = events.lock().unwrap().clone();
+            (res, logged)
+        })
+    };
+
+    // Resolving against the device PIT
+    let (res, logged) = run(None, PartitionTarget::Auto);
+    assert!(matches!(res, Err(FlashError::PartitionNotFound(_))));
+    assert_eq!(logged, [MockEvent::PitDump, MockEvent::EndSession]);
+
+    let (res, logged) = run(None, PartitionTarget::Id(u32::MAX));
+    assert!(matches!(
+        res,
+        Err(FlashError::PartitionIdNotFound(u32::MAX))
+    ));
+    assert_eq!(logged, [MockEvent::PitDump, MockEvent::EndSession]);
+
+    // Resolving against a local PIT, before anything is sent
+    let (res, logged) = run(Some(Q7MQ_PIT), PartitionTarget::Auto);
+    assert!(matches!(res, Err(FlashError::PartitionNotFound(_))));
+    assert_eq!(logged, [MockEvent::EndSession]);
+}
+
+#[test]
+fn test_execute_ends_session_when_super_size_check_fails() {
+    let tar_bytes = build_tar(&[
+        ("meta-data/super_used_size.txt", b"27276104\n"),
+        ("boot.img", b"DUMMY BOOT IMAGE DATA"),
+    ]);
+
+    futures::executor::block_on(async {
+        let backend = MockBackend::with_profile(crate::usb::DeviceProfile::sm_f968b())
+            .with_protocol_version(3)
+            .with_fail_check_super_size(-1);
+        let events = backend.event_log();
+        let session = mock_session(backend).await;
+
+        let res = FlashRequest::new()
+            .packages([("AP.tar", Cursor::new(tar_bytes.as_slice()))])
+            .run(session)
+            .await;
+
+        assert!(matches!(res, Err(FlashError::SuperSizeCheckFailed(_))));
+        assert_eq!(events.lock().unwrap().last(), Some(&MockEvent::EndSession));
+    });
 }
 
 #[test]
