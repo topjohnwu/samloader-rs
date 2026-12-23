@@ -20,6 +20,7 @@ import init, {
   fus_download,
   fus_fetch_history,
   fus_inspect_firmware,
+  fus_resolve_server,
   get_backend_options,
   pair_download_device,
   pair_samsung_device,
@@ -227,6 +228,8 @@ const FUS_DOWNLOAD_OPTION_KEYS = new Set([
   "model",
   "region",
   "version",
+  "server",
+  "expectedFingerprint",
   "mode",
   "entryNames",
   "concurrency",
@@ -263,16 +266,24 @@ export async function prepareFlash(files, options = {}) {
   return await prepare_flash(files, flashOptions);
 }
 
+/** Resolve the server once for the lookup, inspection and subsequent download. */
+export async function fusResolveServer(cdn, transport, onLookupFailure) {
+  if (cdn == null) return undefined; // Older helper script or Android app.
+  await initWasm();
+  return await fus_resolve_server(cdn, transport, onLookupFailure);
+}
+
 /**
  * Fetches available firmware versions for a Samsung model and region CSC from FUS.
  * @param {string} model Device model (e.g. `"SM-S931U1"`)
  * @param {string} region Region / CSC code (e.g. `"XAA"`)
  * @param {Function} transport JS HTTP transport callback
+ * @param {number} [server] Resolved FUS server
  * @returns {Promise<{ latest: string, previous: string[], beta: string[] }>}
  */
-export async function fusFetchHistory(model, region, transport) {
+export async function fusFetchHistory(model, region, transport, server) {
   await initWasm();
-  return await fus_fetch_history(model, region, transport);
+  return await fus_fetch_history(model, region, transport, server);
 }
 
 /**
@@ -281,16 +292,17 @@ export async function fusFetchHistory(model, region, transport) {
  * @param {string} region Region / CSC code (e.g. `"XAA"`)
  * @param {string} version Firmware version string (`PDA/CSC/CP` or `PDA/CSC/CP/BL`)
  * @param {Function} transport JS HTTP transport callback
- * @returns {Promise<{ version: string, filename: string, decryptedFilename: string, encryptedSize: number, decryptedSize: number, fingerprintHex: string, entries: { name: string, component: "bl" | "ap" | "cp" | "csc" | "home_csc" | "userdata" | null, compressedSize: number, uncompressedSize: number }[] }>}
+ * @param {number} [server] Resolved FUS server
+ * @returns {Promise<{ version: string, filename: string, decryptedFilename: string, encryptedSize: number, decryptedSize: number, fingerprintHex: string, server?: number, entries: { name: string, component: "bl" | "ap" | "cp" | "csc" | "home_csc" | "userdata" | null, compressedSize: number, uncompressedSize: number }[] }>}
  */
-export async function fusInspectFirmware(model, region, version, transport) {
+export async function fusInspectFirmware(model, region, version, transport, server) {
   await initWasm();
-  return await fus_inspect_firmware(model, region, version, transport);
+  return await fus_inspect_firmware(model, region, version, transport, server);
 }
 
 /**
  * Downloads and decrypts (or extracts) firmware from FUS into the specified browser storage target.
- * @param {{ model: string, region: string, version: string, mode: "zip" | "entries", entryNames?: string[], concurrency?: number, buffered?: boolean, force?: boolean }} params
+ * @param {{ model: string, region: string, version: string, server?: number, expectedFingerprint?: string, mode: "zip" | "entries", entryNames?: string[], concurrency?: number, buffered?: boolean, force?: boolean }} params
  *   `concurrency` defaults to `4` (clamped to `1..=4` when `buffered` is `true`, or `1..=8` when `false`).
  *   `buffered` defaults to `false` (fixed 16 MiB streaming ranges; set `true` for adaptive 2-32 MiB ranges on buffered transports).
  * @param {{ kind: "opfs" | "directory", buildKey?: string, meta?: object, dirHandle?: FileSystemDirectoryHandle }} target

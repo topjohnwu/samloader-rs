@@ -51,6 +51,14 @@ async fn download_firmware() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+### Regional servers
+
+Use `FusClient::new()?.with_route(FusRoute::China)` or pass `FusRoute::Global` to select paired HTTPS control and download servers before querying firmware. The route is independent of the firmware CSC and stays fixed through session refreshes. For range requests, the CDN must return HTTP 206 with a `Content-Range` matching the requested slice and encrypted firmware size.
+
+`FusRoute::detect(&http_client).await` optionally queries Samsung's IP gateway using an `HttpClient`. Callers choose their own timeout and fallback policy.
+
+Without `with_route`, the original global HTTP download URL is retained for compatibility with older Web and Android relays.
+
 ## License
 
 This project is licensed under the Apache License, Version 2.0.

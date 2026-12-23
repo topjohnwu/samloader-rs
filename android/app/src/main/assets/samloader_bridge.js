@@ -193,6 +193,7 @@
     const fusBridge = Object.freeze({
       version: "1.0.0",
       builtin: true,
+      regionalFus: true,
       responseTypeStream: "stream",
       request(details) {
         if (!details || typeof details !== "object") {

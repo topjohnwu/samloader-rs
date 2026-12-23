@@ -27,6 +27,7 @@ import {
   initBridgeAnnouncementListener,
   inspectFirmwareVersion,
   setArchiveRowChecked,
+  setServerCdn,
   setServerOutputMode,
   setSmartCscChoice,
 } from "../app/server.js";
@@ -50,6 +51,7 @@ import { formatBytes } from "./util.js";
 const STORAGE_SOURCE = "samloader.firmwareSource";
 const STORAGE_MODEL = "samloader.serverModel";
 const STORAGE_REGION = "samloader.serverRegion";
+const STORAGE_CDN = "samloader.serverCdn";
 const STORAGE_CONCURRENCY = "samloader.serverConcurrency";
 
 const SMART_CSC_CHOICES = [
@@ -248,6 +250,9 @@ function updateDeviceBootloaderPill() {
 function syncLookupInputsChange() {
   const model = getLookupModel();
   const region = getLookupRegion();
+  if (state.serverModel !== model || state.serverRegion !== region) {
+    state.serverLookupFallback = false;
+  }
   state.serverModel = model;
   state.serverRegion = region;
 
@@ -592,6 +597,8 @@ export function setupServerPanel() {
   const serverPanel = document.getElementById("server-panel");
   const modelInput = document.getElementById("server-model");
   const regionInput = document.getElementById("server-region");
+  const cdnSelect = document.getElementById("server-cdn");
+  const cdnNote = document.getElementById("server-cdn-note");
   const concurrencySelect = document.getElementById("server-concurrency");
   const versionSection = document.getElementById("server-version-section");
   const versionSelect = document.getElementById("server-version-select");
@@ -620,6 +627,7 @@ export function setupServerPanel() {
   }
   state.serverModel = getLookupModel();
   state.serverRegion = getLookupRegion();
+  setServerCdn(readStorage(STORAGE_CDN));
 
   const savedConcurrency = Number(readStorage(STORAGE_CONCURRENCY));
   if (Number.isInteger(savedConcurrency) && savedConcurrency >= 1) {
@@ -638,6 +646,26 @@ export function setupServerPanel() {
 
   const render = (s, d) => {
     if (serverPanel) serverPanel.hidden = !d.isServer;
+
+    if (cdnSelect) {
+      cdnSelect.value = d.serverCdn ?? "global";
+      cdnSelect.disabled = !d.bridgeReady || !d.serverCdn || d.serverBusy;
+    }
+    if (cdnNote) {
+      const fallback = d.serverCdn === "auto" && s.serverLookupFallback;
+      let note = "";
+      if (d.bridgeReady && !d.serverCdn) {
+        const bridge = s.fusBridge.builtin ? "Android app" : "helper script";
+        note = `This ${bridge} supports the Global server only.`;
+      } else if (fallback) {
+        note = "Automatic server detection failed. Using Global. You can select Mainland China manually.";
+      } else if (d.serverCdn === "auto") {
+        note = "Auto asks Samsung to locate your public IP. Your CSC still selects the firmware.";
+      }
+      cdnNote.classList.toggle("is-warning", fallback);
+      if (cdnNote.textContent !== note) cdnNote.textContent = note;
+      cdnNote.hidden = !note;
+    }
 
     if (concurrencySelect) {
       if (d.maxServerConcurrency !== lastMaxConcurrency) {
@@ -813,6 +841,11 @@ export function setupServerPanel() {
     normalizeUpperInput(regionInput);
     state.serverLookupError = "";
     syncLookupInputsChange();
+  });
+
+  cdnSelect?.addEventListener("change", () => {
+    setServerCdn(cdnSelect.value);
+    writeStorage(STORAGE_CDN, state.serverCdn);
   });
 
   detectServerBtn?.addEventListener("click", handleDetectFromDevice);

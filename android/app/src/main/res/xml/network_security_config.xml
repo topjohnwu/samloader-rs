@@ -1,8 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
-    <!-- Samsung FUS serves encrypted firmware binaries over plain HTTP -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">cloud-neofussvr.samsungmobile.com</domain>
-    </domain-config>
 </network-security-config>

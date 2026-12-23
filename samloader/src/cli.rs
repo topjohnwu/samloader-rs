@@ -129,6 +129,13 @@ pub(crate) enum Command {
     FixUsb,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum CdnMode {
+    Global,
+    Cn,
+    Auto,
+}
+
 /// Options identifying a firmware on Samsung's update servers.
 #[derive(Args)]
 pub(crate) struct FusArgs {
@@ -139,6 +146,10 @@ pub(crate) struct FusArgs {
     /// Region CSC code (e.g. XAA)
     #[arg(short, long)]
     pub(crate) region: String,
+
+    /// FUS and download servers. Only auto asks Samsung to locate your public IP
+    #[arg(long, value_enum, default_value = "global")]
+    pub(crate) cdn: CdnMode,
 }
 
 /// Options of commands that run an Odin session.
@@ -363,6 +374,24 @@ pub(crate) struct VerifyMd5Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_firmware_server_options() {
+        for (command, flags, expected) in [
+            ("download", &[][..], CdnMode::Global),
+            ("check-update", &["--cdn", "cn"], CdnMode::Cn),
+        ] {
+            let args = ["samloader", command, "-m", "SM-S931U1", "-r", "XAA"];
+            let cli = Cli::try_parse_from(args.into_iter().chain(flags.iter().copied())).unwrap();
+            let fus = match cli.command {
+                Command::Download(args) => args.fus,
+                Command::CheckUpdate(args) => args.fus,
+                _ => unreachable!(),
+            };
+            assert_eq!(fus.cdn, expected);
+            assert_eq!(fus.region, "XAA");
+        }
+    }
 
     #[test]
     fn test_odin_component_parser() {

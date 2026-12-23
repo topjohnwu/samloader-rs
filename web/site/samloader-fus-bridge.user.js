@@ -12,6 +12,9 @@
 // @grant        unsafeWindow
 // @connect      neofussvr.sslcs.cdngc.net
 // @connect      cloud-neofussvr.samsungmobile.com
+// @connect      cnfussvr.sslcs.cdngc.net
+// @connect      cloud-cnfussvr.sslcs.cdngc.net
+// @connect      neofusgate.samsung.com.cn
 // @connect      fota-cloud-dn.ospserver.net
 // @run-at       document-end
 // ==/UserScript==
@@ -50,7 +53,17 @@
     return;
   }
 
-  function validateAllowedUrl(rawUrl) {
+  const GATEWAY = "https://neofusgate.samsung.com.cn/api/ipaddr";
+  const GLOBAL_CDN = "cloud-neofussvr.samsungmobile.com";
+  const CHINA_CDN = "cloud-cnfussvr.sslcs.cdngc.net";
+  const CHINA_CONTROL_PATHS = new Set([
+    "/SmartHistory.do",
+    "/NF_SmartDownloadGenerateNonce.do",
+    "/NF_SmartDownloadBinaryInform.do",
+    "/NF_SmartDownloadBinaryInitForMass.do",
+  ]);
+
+  function validateAllowedUrl(rawUrl, method) {
     if (typeof rawUrl !== "string" || !rawUrl) {
       throw new Error("Missing request URL");
     }
@@ -63,21 +76,30 @@
     if (parsed.username || parsed.password) {
       throw new Error(`URL credentials are not allowed: ${parsed.hostname}`);
     }
-    const { protocol, hostname, port } = parsed;
-    if (
-      protocol === "https:" &&
-      (port === "" || port === "443") &&
-      (hostname === "neofussvr.sslcs.cdngc.net" ||
-        hostname === "fota-cloud-dn.ospserver.net")
-    ) {
-      return parsed.href;
+    // A cached older web app may still request the original HTTP download URL.
+    if (parsed.origin === `http://${GLOBAL_CDN}`) {
+      parsed.protocol = "https:";
     }
-    if (
-      protocol === "http:" &&
-      (port === "" || port === "80") &&
-      hostname === "cloud-neofussvr.samsungmobile.com"
-    ) {
-      return parsed.href;
+    const { protocol, hostname, port, pathname } = parsed;
+    if (protocol === "https:" && !port) {
+      if (hostname === "neofussvr.sslcs.cdngc.net" || hostname === "fota-cloud-dn.ospserver.net") {
+        return parsed.href;
+      }
+      if (
+        method === "POST" &&
+        hostname === "cnfussvr.sslcs.cdngc.net" &&
+        CHINA_CONTROL_PATHS.has(pathname)
+      ) {
+        return parsed.href;
+      }
+      if (method === "GET" && parsed.href === GATEWAY) return parsed.href;
+      if (
+        method === "GET" &&
+        pathname === "/NF_SmartDownloadBinaryForMass.do" &&
+        (hostname === GLOBAL_CDN || hostname === CHINA_CDN)
+      ) {
+        return parsed.href;
+      }
     }
     throw new Error(`Blocked request to disallowed URL: ${parsed.origin}`);
   }
@@ -88,6 +110,7 @@
       typeof GM.xmlHttpRequest.RESPONSE_TYPE_STREAM === "string"
         ? GM.xmlHttpRequest.RESPONSE_TYPE_STREAM
         : "stream",
+    regionalFus: true,
     request(details) {
       if (!details || typeof details !== "object") {
         throw new Error("Missing request details");
@@ -96,8 +119,17 @@
       if (method !== "GET" && method !== "POST") {
         throw new Error(`Unsupported HTTP method: ${method}`);
       }
-      const url = validateAllowedUrl(details.url);
+      const url = validateAllowedUrl(details.url, method);
       const req = { ...details, method, url };
+      if (url === GATEWAY) {
+        req.anonymous = true;
+        req.redirect = "manual";
+        delete req.cookie;
+        req.headers = { ...req.headers };
+        for (const name of Object.keys(req.headers)) {
+          if (name.toLowerCase() === "cookie") delete req.headers[name];
+        }
+      }
       delete req.user;
       delete req.password;
       const handle = GM.xmlHttpRequest(req);

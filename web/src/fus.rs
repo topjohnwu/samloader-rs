@@ -20,10 +20,11 @@ use crate::storage::{DownloadStorage, DownloadTarget, PartHandle};
 use crate::{js_obj, to_js_err};
 use futures::channel::oneshot;
 use futures::future::{Either, FutureExt, Shared, select, try_join_all};
+use futures_timer::Delay;
 use samloader_fus::{
-    DataSource, FusClient, OdinComponent, ParallelDataSource, PartSink, Resumable, TransferConfig,
-    TransferError, TransferObserver, TransferStart, TransferWarning, ZipArchive, ZipEntry,
-    transfer_resumable,
+    BinaryInform, DataSource, DownloadSession, FusClient, FusRoute, OdinComponent,
+    ParallelDataSource, PartSink, Resumable, TransferConfig, TransferError, TransferObserver,
+    TransferStart, TransferWarning, ZipArchive, ZipEntry, transfer_resumable,
 };
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
@@ -61,6 +62,64 @@ enum DownloadMode {
     Entries,
 }
 
+/// A resolved server choice passed from lookup to inspection and the download worker.
+/// Older bridges omit it to keep using the original global download URL.
+#[wasm_bindgen]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum FusServer {
+    Global,
+    China,
+    /// Only a gateway-selected China session may fall back to Global.
+    AutoChina,
+}
+
+/// Resolve the preference once per lookup, not once per firmware request.
+/// Notify the UI only when the IP lookup fails, not when Samsung selects Global.
+#[wasm_bindgen]
+pub async fn fus_resolve_server(
+    mode: String,
+    transport: js_sys::Function,
+    on_lookup_failure: Option<js_sys::Function>,
+) -> Result<FusServer, JsValue> {
+    match mode.as_str() {
+        "global" => return Ok(FusServer::Global),
+        "cn" => return Ok(FusServer::China),
+        "auto" => {}
+        _ => return Err(JsValue::from_str("Invalid firmware server selection")),
+    }
+    let http = JsHttpClient::new(transport);
+    let lookup = pin!(FusRoute::detect(&http));
+    match select(lookup, Delay::new(Duration::from_secs(4))).await {
+        Either::Left((Ok(FusRoute::China), _)) => {
+            crate::progress::emit_log("Samsung selected mainland China FUS");
+            return Ok(FusServer::AutoChina);
+        }
+        Either::Left((Ok(FusRoute::Global), _)) => {
+            crate::progress::emit_log("Samsung selected global FUS");
+            return Ok(FusServer::Global);
+        }
+        Either::Left((Err(err), _)) => crate::progress::emit_log(&format!(
+            "Samsung region lookup failed ({err}); using global FUS"
+        )),
+        Either::Right(_) => {
+            crate::progress::emit_log("Samsung region lookup timed out; using global FUS")
+        }
+    }
+    if let Some(notify) = on_lookup_failure {
+        let _ = notify.call0(&JsValue::NULL);
+    }
+    Ok(FusServer::Global)
+}
+
+fn fus_client(transport: &js_sys::Function, server: Option<FusServer>) -> FusClient<JsHttpClient> {
+    let client = FusClient::with_client(JsHttpClient::new(transport.clone()));
+    match server {
+        None => client,
+        Some(FusServer::Global) => client.with_route(FusRoute::Global),
+        Some(FusServer::China | FusServer::AutoChina) => client.with_route(FusRoute::China),
+    }
+}
+
 /// Options for [`fus_download`]. Constructed in JavaScript with `new FusDownloadOptions()`
 /// and set field by field.
 #[wasm_bindgen]
@@ -75,6 +134,11 @@ pub struct FusDownloadOptions {
     /// Firmware version string (`PDA/CSC/CP` or `PDA/CSC/CP/BL`).
     #[wasm_bindgen(getter_with_clone)]
     pub version: Option<String>,
+    /// Resolved route returned by firmware inspection.
+    pub server: Option<FusServer>,
+    /// Bind the download to the inspected archive, including across a fallback.
+    #[wasm_bindgen(getter_with_clone, js_name = expectedFingerprint)]
+    pub expected_fingerprint: Option<String>,
     /// Download mode: `"zip"` or `"entries"`.
     #[wasm_bindgen(getter_with_clone)]
     pub mode: Option<String>,
@@ -105,6 +169,8 @@ struct ParsedDownloadOptions {
     model: String,
     region: String,
     version: String,
+    server: Option<FusServer>,
+    expected_fingerprint: Option<String>,
     mode: DownloadMode,
     entry_names: Option<Vec<String>>,
     concurrency: usize,
@@ -157,6 +223,8 @@ impl ParsedDownloadOptions {
             model,
             region,
             version,
+            server: opts.server,
+            expected_fingerprint: opts.expected_fingerprint,
             mode,
             entry_names: opts.entry_names,
             concurrency,
@@ -637,6 +705,7 @@ pub async fn fus_fetch_history(
     model: String,
     region: String,
     transport: js_sys::Function,
+    server: Option<FusServer>,
 ) -> Result<JsValue, JsValue> {
     let model = model.trim();
     let region = region.trim();
@@ -644,7 +713,7 @@ pub async fn fus_fetch_history(
         return Err(JsValue::from_str("Model and region must not be empty"));
     }
 
-    let client = FusClient::with_client(JsHttpClient::new(transport));
+    let client = fus_client(&transport, server);
     let info = client
         .fetch_history(model, region)
         .await
@@ -660,15 +729,78 @@ pub async fn fus_fetch_history(
     })
 }
 
+enum PreparedDownload {
+    Complete(BinaryInform, u64),
+    Ready(DownloadSession<JsHttpClient>),
+}
+
+impl PreparedDownload {
+    fn into_session(self) -> DownloadSession<JsHttpClient> {
+        match self {
+            Self::Ready(session) => session,
+            Self::Complete(..) => unreachable!("only a complete local ZIP can skip setup"),
+        }
+    }
+}
+
+// Retry only FUS setup and the initial tail probe. A local storage error,
+// cancellation or failure after setup must never restart a transfer.
+async fn prepare_download(
+    transport: &js_sys::Function,
+    mut server: Option<FusServer>,
+    model: &str,
+    region: &str,
+    version: &str,
+    check_zip: Option<&DownloadStorage>,
+    expected_fingerprint: Option<&str>,
+) -> Result<(Option<FusServer>, PreparedDownload), String> {
+    loop {
+        let client = fus_client(transport, server);
+        let result = match client.fetch_binary_info(model, region, version).await {
+            Ok(info) => {
+                // Check the inspected build before accessing storage or requesting a ticket.
+                // A different build is not a transport failure and must not trigger a retry.
+                if let Some(expected) = expected_fingerprint
+                    && expected != format_hex_16(&info.fingerprint())
+                {
+                    return Err(
+                        "Firmware differs from the inspected archive; check versions again".into(),
+                    );
+                }
+                if let Some(storage) = check_zip
+                    && let Some(size) = storage
+                        .is_complete(info.decrypted_filename(), info.decrypted_size_bounds())
+                        .await?
+                {
+                    return Ok((server, PreparedDownload::Complete(info, size)));
+                }
+                client.init_download(info).await
+            }
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(session) => return Ok((server, PreparedDownload::Ready(session))),
+            Err(err) if server == Some(FusServer::AutoChina) => {
+                crate::progress::emit_log(&format!(
+                    "China FUS setup failed ({err}); retrying with global FUS"
+                ));
+                server = Some(FusServer::Global);
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
 /// Queries firmware metadata and reads the encrypted ZIP Central Directory without downloading payloads.
 ///
-/// Returns `{ version, filename, decryptedFilename, encryptedSize, decryptedSize, fingerprintHex, entries }`.
+/// Returns `{ version, filename, decryptedFilename, encryptedSize, decryptedSize, fingerprintHex, server, entries }`.
 #[wasm_bindgen]
 pub async fn fus_inspect_firmware(
     model: String,
     region: String,
     version: String,
     transport: js_sys::Function,
+    server: Option<FusServer>,
 ) -> Result<JsValue, JsValue> {
     let model = model.trim();
     let region = region.trim();
@@ -679,19 +811,18 @@ pub async fn fus_inspect_firmware(
         ));
     }
 
-    let client = FusClient::with_client(JsHttpClient::new(transport));
-    let info = client
-        .fetch_binary_info(model, region, version)
-        .await
-        .map_err(to_js_err)?;
-
+    let (server, prepared) =
+        prepare_download(&transport, server, model, region, version, None, None)
+            .await
+            .map_err(to_js_err)?;
+    let session = prepared.into_session();
+    let info = session.info();
     let resolved_version = info.version().to_string();
     let filename = info.filename().to_string();
     let decrypted_filename = info.decrypted_filename().to_string();
     let encrypted_size = info.encrypted_size();
     let fingerprint_hex = format_hex_16(&info.fingerprint());
 
-    let session = client.init_download(info).await.map_err(to_js_err)?;
     let decrypted_size = session.size();
     let source = ParallelDataSource::new(session, 1);
     let archive = ZipArchive::open(source).await.map_err(to_js_err)?;
@@ -713,6 +844,7 @@ pub async fn fus_inspect_firmware(
         "encryptedSize" => encrypted_size as f64,
         "decryptedSize" => decrypted_size as f64,
         "fingerprintHex" => fingerprint_hex,
+        "server" => server.map(|s| s as u32),
         "entries" => entries,
     })
 }
@@ -737,12 +869,24 @@ pub async fn fus_download(
 
     let storage = DownloadStorage::open(&target);
 
-    let client = FusClient::with_client(JsHttpClient::new(transport));
-    let info = run_cancellable(
+    let check_zip = (parsed.mode == DownloadMode::Zip && !parsed.force).then_some(&storage);
+    let (_, prepared) = run_cancellable(
         &cancel,
-        client.fetch_binary_info(&parsed.model, &parsed.region, &parsed.version),
+        prepare_download(
+            &transport,
+            parsed.server,
+            &parsed.model,
+            &parsed.region,
+            &parsed.version,
+            check_zip,
+            parsed.expected_fingerprint.as_deref(),
+        ),
     )
     .await?;
+    let info = match &prepared {
+        PreparedDownload::Complete(info, _) => info,
+        PreparedDownload::Ready(session) => session.info(),
+    };
 
     let resolved_version = info.version().to_string();
     let filename = info.filename().to_string();
@@ -757,22 +901,12 @@ pub async fn fus_download(
         DownloadMode::Zip => {
             let progress = ProgressState::new_arc(1, *size_bounds.end(), on_progress);
 
-            let existing_size = if parsed.force {
-                None
-            } else {
-                run_cancellable(
-                    &cancel,
-                    storage.is_complete(&decrypted_filename, size_bounds),
-                )
-                .await?
-            };
-
-            if let Some(size) = existing_size {
+            if let PreparedDownload::Complete(_, size) = prepared {
                 progress.overall_total.set(size);
                 progress.finish_file(1, &decrypted_filename, true, size);
                 push_downloaded_file(&files_js, &decrypted_filename, None, size);
             } else {
-                let session = run_cancellable(&cancel, client.init_download(info)).await?;
+                let session = prepared.into_session();
                 let decrypted_size = session.size();
                 progress.overall_total.set(decrypted_size);
 
@@ -799,7 +933,7 @@ pub async fn fus_download(
         DownloadMode::Entries => {
             let progress = ProgressState::new_arc(0, 0, on_progress);
 
-            let session = run_cancellable(&cancel, client.init_download(info)).await?;
+            let session = prepared.into_session();
             let parallel = ParallelDataSource::new(session, parsed.concurrency)
                 .with_observer(Arc::clone(&progress))
                 .with_task_blocks(if parsed.buffered {

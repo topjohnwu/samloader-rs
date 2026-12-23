@@ -30,6 +30,7 @@ pub mod http;
 mod odin;
 mod parallel;
 mod resumable;
+mod route;
 #[cfg(test)]
 mod test_util;
 mod transfer;
@@ -46,6 +47,7 @@ pub use transfer::{PartSink, TransferConfig, TransferError, TransferStart, trans
 pub use error::{Error, Result};
 pub use fusclient::{DownloadSession, FusClient};
 pub use odin::OdinComponent;
+pub use route::FusRoute;
 pub use xml::{BinaryInform, VersionInfo};
 pub use zip::{ZipArchive, ZipEntry, ZipEntryStream};
 

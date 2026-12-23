@@ -217,6 +217,13 @@ describe("getDerivedState", () => {
     ]);
   });
 
+  test("ignores a saved server preference until the bridge supports regional FUS", () => {
+    const s = makeState({ fusBridge: { connected: true }, serverCdn: "auto" });
+    assert.equal(getDerivedState(s).serverCdn, undefined);
+    s.fusBridge.regionalFus = true;
+    assert.equal(getDerivedState(s).serverCdn, "auto");
+  });
+
   test("derives maxServerConcurrency and clamped serverConcurrency across bridge modes", () => {
     // Unchecked default bridge -> browser cap (4), unset preference defaults to 4
     const unchecked = getDerivedState(makeState());

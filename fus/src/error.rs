@@ -61,6 +61,10 @@ pub enum HttpError {
     #[error("HTTP status {0}")]
     Status(u16),
 
+    /// The CDN ignored a range request or returned an inconsistent byte range.
+    #[error("Invalid Content-Range: {0}")]
+    InvalidContentRange(String),
+
     /// The underlying HTTP client backend reported an error.
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),

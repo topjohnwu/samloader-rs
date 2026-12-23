@@ -26,10 +26,20 @@ import urllib.parse
 SITE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "site"))
 PORT = int(sys.argv[1] if len(sys.argv) > 1 else "8088")
 
-ALLOWED_TARGETS = {
-    ("https", "neofussvr.sslcs.cdngc.net", 443),
-    ("http", "cloud-neofussvr.samsungmobile.com", 80),
-    ("https", "fota-cloud-dn.ospserver.net", 443),
+GATEWAY_HOST = "neofusgate.samsung.com.cn"
+CHINA_FUS = "cnfussvr.sslcs.cdngc.net"
+CHINA_CONTROL_PATHS = {
+    "/SmartHistory.do",
+    "/NF_SmartDownloadGenerateNonce.do",
+    "/NF_SmartDownloadBinaryInform.do",
+    "/NF_SmartDownloadBinaryInitForMass.do",
+}
+CDN_HOSTS = {"cloud-neofussvr.samsungmobile.com", "cloud-cnfussvr.sslcs.cdngc.net"}
+ALLOWED_HOSTS = CDN_HOSTS | {
+    GATEWAY_HOST,
+    CHINA_FUS,
+    "neofussvr.sslcs.cdngc.net",
+    "fota-cloud-dn.ospserver.net",
 }
 
 # Thread-safe per-host cookie jar mimicking browser / reqwest cookie_store(true)
@@ -146,17 +156,30 @@ GM_SHIM_HTML = r"""
 """
 
 
-def validate_url(raw_url: str):
+def validate_url(raw_url: str, method: str):
     parsed = urllib.parse.urlsplit(raw_url)
-    scheme = parsed.scheme.lower()
-    host = (parsed.hostname or "").lower()
-    port = parsed.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
-    if (scheme, host, port) not in ALLOWED_TARGETS:
-        raise ValueError(f"Host not allowed: {raw_url}")
+    host = parsed.hostname
+    if (
+        parsed.scheme != "https"
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or host not in ALLOWED_HOSTS
+    ):
+        raise ValueError("Only allowlisted HTTPS origins are supported")
+    if method not in ("GET", "POST"):
+        raise ValueError("Unsupported method")
+    if host == GATEWAY_HOST and (
+        method != "GET" or parsed.path != "/api/ipaddr" or parsed.query or parsed.fragment
+    ):
+        raise ValueError("Invalid IP lookup")
+    if host == CHINA_FUS and (method != "POST" or parsed.path not in CHINA_CONTROL_PATHS):
+        raise ValueError("Invalid FUS request")
+    if host in CDN_HOSTS and (method != "GET" or parsed.path != "/NF_SmartDownloadBinaryForMass.do"):
+        raise ValueError("Invalid download request")
     path = parsed.path or "/"
     if parsed.query:
         path = f"{path}?{parsed.query}"
-    return scheme, host, port, path
+    return host, path
 
 
 class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
@@ -218,7 +241,7 @@ class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
             method = str(meta.get("method", "GET")).upper()
             url = str(meta.get("url", ""))
             req_headers = meta.get("headers", [])
-            scheme, host, port, path = validate_url(url)
+            host, path = validate_url(url, method)
         except Exception as e:
             body = f"Invalid relay request: {e}".encode("utf-8")
             self.send_response(400)
@@ -239,6 +262,8 @@ class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
             if kl == "host":
                 continue
             if kl == "cookie":
+                if host == GATEWAY_HOST:
+                    continue
                 has_cookie = True
             if kl == "content-length":
                 has_content_length = True
@@ -247,7 +272,7 @@ class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
         if method == "POST" and not has_content_length:
             send_headers["Content-Length"] = str(len(req_body))
 
-        if not has_cookie:
+        if not has_cookie and host != GATEWAY_HOST:
             with COOKIE_LOCK:
                 host_cookies = COOKIE_JAR.get(host)
                 if host_cookies:
@@ -258,11 +283,8 @@ class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
         conn = None
         t0 = time.monotonic()
         try:
-            if scheme == "https":
-                ctx = ssl.create_default_context()
-                conn = http.client.HTTPSConnection(host, port, timeout=30, context=ctx)
-            else:
-                conn = http.client.HTTPConnection(host, port, timeout=30)
+            ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(host, timeout=30, context=ctx)
 
             conn.request(
                 method,
@@ -281,12 +303,11 @@ class FusRelayHandler(http.server.SimpleHTTPRequestHandler):
             ):
                 sys.stderr.write(
                     f"[upstream] {method} {host}{path[:60]} range={send_headers.get('Range')} "
-                    f"status={resp.status} hdr_dt={hdr_dt:.2f}s "
-                    f"set_cookie={resp.headers.get_all('Set-Cookie')}\n"
+                    f"status={resp.status} hdr_dt={hdr_dt:.2f}s\n"
                 )
 
             set_cookies = resp.headers.get_all("Set-Cookie") or []
-            if set_cookies:
+            if set_cookies and host != GATEWAY_HOST:
                 with COOKIE_LOCK:
                     jar = COOKIE_JAR.setdefault(host, {})
                     for sc in set_cookies:
